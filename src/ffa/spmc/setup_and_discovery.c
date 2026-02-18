@@ -20,7 +20,7 @@ struct ffa_value ffa_setup_spmc_id_get(void)
 	 * Since we are running in the SPMC use FFA_ID_GET to fetch our
 	 * ID from the SPMD.
 	 */
-	return smc_ffa_call((struct ffa_value){.func = FFA_ID_GET_32});
+	return smc_ffa_call_ext((struct ffa_value){.func = FFA_ID_GET_32});
 }
 
 /**
@@ -133,4 +133,14 @@ bool ffa_setup_acquire_receiver_rx(struct vm_locked to_locked,
 	(void)ret;
 
 	return true;
+}
+
+bool ffa_ns_res_info_get_forward(struct vm_locked current_locked,
+				 struct ffa_value args, struct ffa_value *ret)
+{
+	(void)current_locked;
+	(void)args;
+	(void)ret;
+
+	return false;
 }

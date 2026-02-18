@@ -6,7 +6,6 @@
  * https://opensource.org/licenses/BSD-3-Clause.
  */
 
-#include <stdalign.h>
 #include <stdint.h>
 
 #include "hf/arch/vm/interrupts.h"
@@ -25,10 +24,7 @@ struct ffa_boot_info_header* get_boot_info_header(void)
 	return boot_info_header;
 }
 
-extern struct hftest_test hftest_begin[];
-extern struct hftest_test hftest_end[];
-
-static noreturn void hftest_wait(void)
+[[noreturn]] static void hftest_wait(void)
 {
 	for (;;) {
 		interrupt_wait();
@@ -55,8 +51,6 @@ void kmain(struct ffa_boot_info_header* boot_info_blob)
 	 * exceptions are logged.
 	 */
 	exception_setup(NULL, NULL);
-
-	hftest_use_list(hftest_begin, hftest_end - hftest_begin);
 
 	hftest_command(&fdt);
 

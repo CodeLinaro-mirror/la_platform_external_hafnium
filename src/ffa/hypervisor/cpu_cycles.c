@@ -10,6 +10,7 @@
 
 #include "hf/api.h"
 #include "hf/ffa/indirect_messaging.h"
+#include "hf/ffa/vm.h"
 #include "hf/ffa_internal.h"
 #include "hf/vcpu.h"
 
@@ -75,7 +76,7 @@ bool ffa_cpu_cycles_check_runtime_state_transition(
 
 	switch (func) {
 	case FFA_YIELD_32:
-		/* Fall through. */
+		[[fallthrough]];
 	case FFA_MSG_SEND_DIRECT_REQ_64:
 	case FFA_MSG_SEND_DIRECT_REQ_32:
 	case FFA_MSG_SEND_DIRECT_REQ2_64:
@@ -83,7 +84,7 @@ bool ffa_cpu_cycles_check_runtime_state_transition(
 		*next_state = VCPU_STATE_BLOCKED;
 		return true;
 	case FFA_MSG_WAIT_32:
-		/* Fall through. */
+		[[fallthrough]];
 	case FFA_MSG_SEND_DIRECT_RESP_64:
 	case FFA_MSG_SEND_DIRECT_RESP_32:
 	case FFA_MSG_SEND_DIRECT_RESP2_64:
@@ -136,4 +137,15 @@ struct ffa_value ffa_cpu_cycles_error_32(struct vcpu *current,
 	(void)error_code;
 	/* TODO: Interface not handled in hypervisor. */
 	return ffa_error(FFA_NOT_SUPPORTED);
+}
+
+struct ffa_value ffa_cpu_cycles_abort(struct vcpu_locked *current_locked,
+				      struct vcpu **next)
+{
+	struct ffa_value to_ret = ffa_error(FFA_ABORTED);
+
+	*next = api_switch_to_primary(*current_locked, to_ret,
+				      VCPU_STATE_ABORTED);
+
+	return (struct ffa_value){.func = FFA_SUCCESS_32};
 }

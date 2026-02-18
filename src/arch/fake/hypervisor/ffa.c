@@ -76,7 +76,7 @@ bool ffa_cpu_cycles_run_forward(ffa_id_t vm_id, ffa_vcpu_index_t vcpu_idx,
 	return false;
 }
 
-void ffa_vm_destroy(struct vm_locked to_destroy_locked)
+void ffa_vm_nwd_free(struct vm_locked to_destroy_locked)
 {
 	(void)to_destroy_locked;
 }
@@ -604,11 +604,13 @@ ffa_memory_attributes_t ffa_memory_add_security_bit_from_mode(
 
 struct ffa_value ffa_cpu_cycles_error_32(struct vcpu *current,
 					 struct vcpu **next,
-					 enum ffa_error error_code)
+					 enum ffa_error error_code,
+					 struct mpool *ppool)
 {
 	(void)current;
 	(void)next;
 	(void)error_code;
+	(void)ppool;
 
 	return ffa_error(FFA_NOT_SUPPORTED);
 }
@@ -618,9 +620,10 @@ bool ffa_setup_partition_info_get_regs_forward_allowed(void)
 	return false;
 }
 
-void ffa_vm_free_resources(struct vm_locked vm_locked)
+void ffa_vm_free_resources(struct vm_locked vm_locked, struct mpool *ppool)
 {
 	(void)vm_locked;
+	(void)ppool;
 }
 
 bool arch_vm_iommu_mm_identity_map(struct vm_locked vm_locked, paddr_t begin,
@@ -661,6 +664,33 @@ bool ffa_direct_msg_handle_framework_msg_resp(struct ffa_value args,
 	(void)ret;
 	(void)current_locked;
 	(void)next;
+
+	return false;
+}
+
+void arch_vm_fini_mm(struct vm *vm, struct mpool *ppool)
+{
+	(void)vm;
+	(void)ppool;
+}
+
+void arch_vm_iommu_fini_mm(struct vm *vm, struct mpool *ppool)
+{
+	(void)vm;
+	(void)ppool;
+}
+
+bool arch_vm_get_range_by_mode(struct vm_locked vm_locked,
+			       const uintptr_t *begin, const uintptr_t *end,
+			       mm_mode_t mode, const uintptr_t *start_addr,
+			       const mm_mode_t *ptable_mode)
+{
+	(void)vm_locked;
+	(void)begin;
+	(void)end;
+	(void)mode;
+	(void)start_addr;
+	(void)ptable_mode;
 
 	return false;
 }

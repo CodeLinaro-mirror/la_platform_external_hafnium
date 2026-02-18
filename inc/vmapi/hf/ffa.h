@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "hf/static_assert.h"
 #include "hf/types.h"
 
 /**
@@ -18,10 +17,11 @@
  *
  * See FF-A specification v1.2 ALP1, section 13.2.1.
  */
-enum ffa_version {
+enum ffa_version : uint32_t {
 	FFA_VERSION_1_0 = 0x10000,
 	FFA_VERSION_1_1 = 0x10001,
 	FFA_VERSION_1_2 = 0x10002,
+	FFA_VERSION_1_3 = 0x10003,
 /*
  * Use the value of `FFA_VERSION` passed by the build system, otherwise default
  * to latest FF-A version.
@@ -29,13 +29,13 @@ enum ffa_version {
 #ifdef FFA_VERSION
 	FFA_VERSION_COMPILED = FFA_VERSION,
 #else
-	FFA_VERSION_COMPILED = FFA_VERSION_1_2,
+	FFA_VERSION_COMPILED = FFA_VERSION_1_3,
 #endif
 };
 
 static_assert((FFA_VERSION_1_0 <= FFA_VERSION_COMPILED) &&
-		      (FFA_VERSION_1_2 >= FFA_VERSION_COMPILED),
-	      "FFA_VERSION_COMPILED must be between v1.0 and v1.2");
+		      (FFA_VERSION_1_3 >= FFA_VERSION_COMPILED),
+	      "FFA_VERSION_COMPILED must be between v1.0 and v1.3");
 
 #define FFA_VERSION_MBZ_BIT (1U << 31U)
 #define FFA_VERSION_MAJOR_SHIFT (16U)
@@ -90,88 +90,105 @@ static inline bool ffa_versions_are_compatible(enum ffa_version caller,
  * FF-A function identifiers.
  * Don't forget to update `ffa_func_name` if you add a new one.
  */
-#define FFA_ERROR_32                        0x84000060
-#define FFA_SUCCESS_32                      0x84000061
-#define FFA_SUCCESS_64                      0xC4000061
-#define FFA_INTERRUPT_32                    0x84000062
-#define FFA_VERSION_32                      0x84000063
-#define FFA_FEATURES_32                     0x84000064
-#define FFA_RX_RELEASE_32                   0x84000065
-#define FFA_RXTX_MAP_32                     0x84000066
-#define FFA_RXTX_MAP_64                     0xC4000066
-#define FFA_RXTX_UNMAP_32                   0x84000067
-#define FFA_PARTITION_INFO_GET_32           0x84000068
-#define FFA_ID_GET_32                       0x84000069
-#define FFA_MSG_POLL_32                     0x8400006A /* Legacy FF-A v1.0 */
-#define FFA_MSG_WAIT_32                     0x8400006B
-#define FFA_YIELD_32                        0x8400006C
-#define FFA_RUN_32                          0x8400006D
-#define FFA_MSG_SEND_32                     0x8400006E /* Legacy FF-A v1.0 */
-#define FFA_MSG_SEND_DIRECT_REQ_32          0x8400006F
-#define FFA_MSG_SEND_DIRECT_REQ_64          0xC400006F
-#define FFA_MSG_SEND_DIRECT_RESP_32         0x84000070
-#define FFA_MSG_SEND_DIRECT_RESP_64         0xC4000070
-#define FFA_MEM_DONATE_32                   0x84000071
-#define FFA_MEM_DONATE_64                   0xC4000071
-#define FFA_MEM_LEND_32                     0x84000072
-#define FFA_MEM_LEND_64                     0xC4000072
-#define FFA_MEM_SHARE_32                    0x84000073
-#define FFA_MEM_SHARE_64                    0xC4000073
-#define FFA_MEM_RETRIEVE_REQ_32             0x84000074
-#define FFA_MEM_RETRIEVE_REQ_64             0xC4000074
-#define FFA_MEM_RETRIEVE_RESP_32            0x84000075
-#define FFA_MEM_RELINQUISH_32               0x84000076
-#define FFA_MEM_RECLAIM_32                  0x84000077
-#define FFA_MEM_FRAG_RX_32                  0x8400007A
-#define FFA_MEM_FRAG_TX_32                  0x8400007B
-#define FFA_NORMAL_WORLD_RESUME             0x8400007C
+enum ffa_function : uint32_t {
+	FFA_ERROR_32                        = 0x84000060,
+	FFA_SUCCESS_32                      = 0x84000061,
+	FFA_SUCCESS_64                      = 0xC4000061,
+	FFA_INTERRUPT_32                    = 0x84000062,
+	FFA_VERSION_32                      = 0x84000063,
+	FFA_FEATURES_32                     = 0x84000064,
+	FFA_RX_RELEASE_32                   = 0x84000065,
+	FFA_RXTX_MAP_32                     = 0x84000066,
+	FFA_RXTX_MAP_64                     = 0xC4000066,
+	FFA_RXTX_UNMAP_32                   = 0x84000067,
+	FFA_PARTITION_INFO_GET_32           = 0x84000068,
+	FFA_ID_GET_32                       = 0x84000069,
+	FFA_MSG_POLL_32                     = 0x8400006A, /* Legacy FF-A v1.0 */
+	FFA_MSG_WAIT_32                     = 0x8400006B,
+	FFA_YIELD_32                        = 0x8400006C,
+	FFA_RUN_32                          = 0x8400006D,
+	FFA_MSG_SEND_32                     = 0x8400006E, /* Legacy FF-A v1.0 */
+	FFA_MSG_SEND_DIRECT_REQ_32          = 0x8400006F,
+	FFA_MSG_SEND_DIRECT_REQ_64          = 0xC400006F,
+	FFA_MSG_SEND_DIRECT_RESP_32         = 0x84000070,
+	FFA_MSG_SEND_DIRECT_RESP_64         = 0xC4000070,
+	FFA_MEM_DONATE_32                   = 0x84000071,
+	FFA_MEM_DONATE_64                   = 0xC4000071,
+	FFA_MEM_LEND_32                     = 0x84000072,
+	FFA_MEM_LEND_64                     = 0xC4000072,
+	FFA_MEM_SHARE_32                    = 0x84000073,
+	FFA_MEM_SHARE_64                    = 0xC4000073,
+	FFA_MEM_RETRIEVE_REQ_32             = 0x84000074,
+	FFA_MEM_RETRIEVE_REQ_64             = 0xC4000074,
+	FFA_MEM_RETRIEVE_RESP_32            = 0x84000075,
+	FFA_MEM_RELINQUISH_32               = 0x84000076,
+	FFA_MEM_RECLAIM_32                  = 0x84000077,
+	FFA_MEM_FRAG_RX_32                  = 0x8400007A,
+	FFA_MEM_FRAG_TX_32                  = 0x8400007B,
+	FFA_NORMAL_WORLD_RESUME             = 0x8400007C,
 
-/* FF-A v1.1 */
-#define FFA_NOTIFICATION_BITMAP_CREATE_32   0x8400007D
-#define FFA_NOTIFICATION_BITMAP_DESTROY_32  0x8400007E
-#define FFA_NOTIFICATION_BIND_32            0x8400007F
-#define FFA_NOTIFICATION_UNBIND_32          0x84000080
-#define FFA_NOTIFICATION_SET_32             0x84000081
-#define FFA_NOTIFICATION_GET_32             0x84000082
-#define FFA_NOTIFICATION_INFO_GET_64        0xC4000083
-#define FFA_RX_ACQUIRE_32                   0x84000084
-#define FFA_SPM_ID_GET_32                   0x84000085
-#define FFA_MSG_SEND2_32                    0x84000086
-#define FFA_SECONDARY_EP_REGISTER_64        0xC4000087
-#define FFA_MEM_PERM_GET_32                 0x84000088
-#define FFA_MEM_PERM_SET_32                 0x84000089
-#define FFA_MEM_PERM_GET_64                 0xC4000088
-#define FFA_MEM_PERM_SET_64                 0xC4000089
+	/* FF-A v1.1 */
+	FFA_NOTIFICATION_BITMAP_CREATE_32   = 0x8400007D,
+	FFA_NOTIFICATION_BITMAP_DESTROY_32  = 0x8400007E,
+	FFA_NOTIFICATION_BIND_32            = 0x8400007F,
+	FFA_NOTIFICATION_UNBIND_32          = 0x84000080,
+	FFA_NOTIFICATION_SET_32             = 0x84000081,
+	FFA_NOTIFICATION_GET_32             = 0x84000082,
+	FFA_NOTIFICATION_INFO_GET_64        = 0xC4000083,
+	FFA_RX_ACQUIRE_32                   = 0x84000084,
+	FFA_SPM_ID_GET_32                   = 0x84000085,
+	FFA_MSG_SEND2_32                    = 0x84000086,
+	FFA_SECONDARY_EP_REGISTER_64        = 0xC4000087,
+	FFA_MEM_PERM_GET_32                 = 0x84000088,
+	FFA_MEM_PERM_SET_32                 = 0x84000089,
+	FFA_MEM_PERM_GET_64                 = 0xC4000088,
+	FFA_MEM_PERM_SET_64                 = 0xC4000089,
 
-/* FF-A v1.2 */
-#define FFA_CONSOLE_LOG_32                  0x8400008A
-#define FFA_CONSOLE_LOG_64                  0xC400008A
-#define FFA_PARTITION_INFO_GET_REGS_64      0xC400008B
-#define FFA_EL3_INTR_HANDLE_32              0x8400008C
-#define FFA_MSG_SEND_DIRECT_REQ2_64	    0xC400008D
-#define FFA_MSG_SEND_DIRECT_RESP2_64        0xC400008E
+	/* FF-A v1.2 */
+	FFA_CONSOLE_LOG_32                  = 0x8400008A,
+	FFA_CONSOLE_LOG_64                  = 0xC400008A,
+	FFA_PARTITION_INFO_GET_REGS_64      = 0xC400008B,
+	FFA_EL3_INTR_HANDLE_32              = 0x8400008C,
+	FFA_MSG_SEND_DIRECT_REQ2_64         = 0xC400008D,
+	FFA_MSG_SEND_DIRECT_RESP2_64        = 0xC400008E,
+
+	/*
+	 * FF-A v1.3 ALP2 spec introduces a new ABI to abort a partition when
+	 * it's execution context encounters a fatal error.
+	 */
+	FFA_ABORT_32                        = 0x84000090,
+	FFA_ABORT_64                        = 0xC4000090,
+	/* FF-A v1.3 */
+	FFA_NS_RES_INFO_GET                 = 0xC400008F,
+};
 
 /**
  * FF-A error codes.
  * Don't forget to update `ffa_error_name` if you add a new one.
+ *
+ * NOTE: Error codes have negative values, but we set the underlying type of the
+ * enum to `uint32_t` because it is more convenient to treat them as unsigned
+ * values: the SMCC calling convention specifies that signed 32 bit values must
+ * be zero-extended when passed in 64-bit registers (ie the upper 32 bits must
+ * be zero).
  */
-enum ffa_error {
-	FFA_NOT_SUPPORTED      = -1,
-	FFA_INVALID_PARAMETERS = -2,
-	FFA_NO_MEMORY          = -3,
-	FFA_BUSY               = -4,
-	FFA_INTERRUPTED        = -5,
-	FFA_DENIED             = -6,
-	FFA_RETRY              = -7,
-	FFA_ABORTED            = -8,
-	FFA_NO_DATA            = -9,
-	FFA_NOT_READY          = -10,
+enum ffa_error : uint32_t {
+	FFA_NOT_SUPPORTED      = UINT32_C(-1),
+	FFA_INVALID_PARAMETERS = UINT32_C(-2),
+	FFA_NO_MEMORY          = UINT32_C(-3),
+	FFA_BUSY               = UINT32_C(-4),
+	FFA_INTERRUPTED        = UINT32_C(-5),
+	FFA_DENIED             = UINT32_C(-6),
+	FFA_RETRY              = UINT32_C(-7),
+	FFA_ABORTED            = UINT32_C(-8),
+	FFA_NO_DATA            = UINT32_C(-9),
+	FFA_NOT_READY          = UINT32_C(-10),
 };
 
 /* clang-format on */
 
 /* Return the name of the function identifier. */
-static inline const char *ffa_func_name(uint32_t func)
+static inline const char *ffa_func_name(enum ffa_function func)
 {
 	switch (func) {
 	case FFA_ERROR_32:
@@ -277,6 +294,10 @@ static inline const char *ffa_func_name(uint32_t func)
 	case FFA_MEM_PERM_SET_64:
 		return "FFA_MEM_PERM_SET_64";
 
+	/* FF-A v1.3 */
+	case FFA_NS_RES_INFO_GET:
+		return "FFA_NS_RES_INFO_GET";
+
 	/* Implementation-defined ABIs. */
 	case FFA_CONSOLE_LOG_32:
 		return "FFA_CONSOLE_LOG_32";
@@ -286,10 +307,16 @@ static inline const char *ffa_func_name(uint32_t func)
 		return "FFA_PARTITION_INFO_GET_REGS_64";
 	case FFA_EL3_INTR_HANDLE_32:
 		return "FFA_EL3_INTR_HANDLE_32";
-
-	default:
-		return "UNKNOWN";
+	case FFA_MSG_SEND_DIRECT_REQ2_64:
+		return "FFA_MSG_SEND_DIRECT_REQ2_64";
+	case FFA_MSG_SEND_DIRECT_RESP2_64:
+		return "FFA_MSG_SEND_DIRECT_REQ2_64 ";
+	case FFA_ABORT_32:
+		return "FFA_ABORT_32";
+	case FFA_ABORT_64:
+		return "FFA_ABORT_64";
 	}
+	return "UNKNOWN";
 }
 
 /* Return the name of the error code. */
@@ -338,7 +365,7 @@ static inline const char *ffa_error_name(enum ffa_error error)
 #define FFA_FEATURES_MEM_RETRIEVE_REQ_MBZ_LO_BIT (2U)
 #define FFA_FEATURES_MEM_RETRIEVE_REQ_MBZ_BIT (0U)
 
-enum ffa_feature_id {
+enum ffa_feature_id : uint32_t {
 	/* Query interrupt ID of Notification Pending Interrupt. */
 	FFA_FEATURE_NPI = 1,
 
@@ -347,6 +374,18 @@ enum ffa_feature_id {
 
 	/* Query interrupt ID of the Managed Exit Interrupt. */
 	FFA_FEATURE_MEI = 3,
+
+	/* FF-A v1.3: Notification features (per-vCPU optionality & counts). */
+	FFA_FEATURE_NOTIFICATION = 4,
+};
+
+/* FF-A v1.3 Notification feature flags (return value of FFA_FEATURES). */
+enum ffa_notification_feature_flags : uint32_t {
+	/* VM per-vCPU not supported */
+	FFA_NOTIFY_FEAT_NO_PER_VCPU_VM = (1U << 0),
+
+	/* SP per-vCPU not supported */
+	FFA_NOTIFY_FEAT_NO_PER_VCPU_SP = (1U << 1),
 };
 
 /** Constants for bitmasks used in FFA_FEATURES. */
@@ -371,7 +410,7 @@ enum ffa_feature_id {
  * The type of memory permissions used by `FFA_MEM_PERM_GET` and
  * `FFA_MEM_PERM_SET`.
  */
-enum ffa_mem_perm {
+enum ffa_mem_perm : uint32_t {
 	FFA_MEM_PERM_RO = 0x7,
 	FFA_MEM_PERM_RW = 0x5,
 	FFA_MEM_PERM_RX = 0x3,
@@ -412,6 +451,14 @@ typedef uint16_t ffa_id_t;
 static inline bool ffa_is_vm_id(ffa_id_t id)
 {
 	return (FFA_ID_MASK & id) == FFA_VM_ID_MASK;
+}
+
+/**
+ * Helper to check if FF-A ID is a SP ID, managed by the hypervisor.
+ */
+static inline bool ffa_is_sp_id(ffa_id_t id)
+{
+	return (FFA_ID_MASK & id) == FFA_ID_MASK;
 }
 
 /**
@@ -589,7 +636,7 @@ static inline const void *ffa_partition_msg_payload_const(
 /* The maximum length possible for a single message. */
 #define FFA_MSG_PAYLOAD_MAX HF_MAILBOX_SIZE
 
-enum ffa_data_access {
+enum ffa_data_access : uint8_t {
 	FFA_DATA_ACCESS_NOT_SPECIFIED,
 	FFA_DATA_ACCESS_RO,
 	FFA_DATA_ACCESS_RW,
@@ -610,7 +657,7 @@ static inline const char *ffa_data_access_name(enum ffa_data_access data_access)
 	}
 }
 
-enum ffa_instruction_access {
+enum ffa_instruction_access : uint8_t {
 	FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED,
 	FFA_INSTRUCTION_ACCESS_NX,
 	FFA_INSTRUCTION_ACCESS_X,
@@ -632,7 +679,7 @@ static inline const char *ffa_instruction_access_name(
 	}
 }
 
-enum ffa_memory_type {
+enum ffa_memory_type : uint8_t {
 	FFA_MEMORY_NOT_SPECIFIED_MEM,
 	FFA_MEMORY_DEVICE_MEM,
 	FFA_MEMORY_NORMAL_MEM,
@@ -650,7 +697,7 @@ static inline const char *ffa_memory_type_name(enum ffa_memory_type type)
 	}
 }
 
-enum ffa_memory_cacheability {
+enum ffa_memory_cacheability : uint8_t {
 	FFA_MEMORY_CACHE_RESERVED = 0x0,
 	FFA_MEMORY_CACHE_NON_CACHEABLE = 0x1,
 	FFA_MEMORY_CACHE_RESERVED_1 = 0x2,
@@ -691,7 +738,7 @@ static inline const char *ffa_device_memory_cacheability_name(
 	}
 }
 
-enum ffa_memory_shareability {
+enum ffa_memory_shareability : uint8_t {
 	FFA_MEMORY_SHARE_NON_SHAREABLE,
 	FFA_MEMORY_SHARE_RESERVED,
 	FFA_MEMORY_OUTER_SHAREABLE,
@@ -718,7 +765,7 @@ static inline const char *ffa_memory_shareability_name(
  * Per section 10.10.4.1, NS bit is reserved for FFA_MEM_DONATE/LEND/SHARE
  * and FFA_MEM_RETRIEVE_REQUEST.
  */
-enum ffa_memory_security {
+enum ffa_memory_security : uint8_t {
 	FFA_MEMORY_SECURITY_UNSPECIFIED = 0,
 	FFA_MEMORY_SECURITY_SECURE = 0,
 	FFA_MEMORY_SECURITY_NON_SECURE,
@@ -736,21 +783,27 @@ static inline const char *ffa_memory_security_name(
 }
 
 typedef struct {
-	uint8_t data_access : 2;
-	uint8_t instruction_access : 2;
+	enum ffa_data_access data_access : 2;
+	enum ffa_instruction_access instruction_access : 2;
 } ffa_memory_access_permissions_t;
+
+static_assert(sizeof(ffa_memory_access_permissions_t) == sizeof(uint8_t),
+	      "ffa_memory_access_permissions_t must be 8 bits wide");
 
 /**
  * This corresponds to table 10.18 of the FF-A v1.1 EAC0 specification, "Memory
  * region attributes descriptor".
  */
 typedef struct {
-	uint8_t shareability : 2;
-	uint8_t cacheability : 2;
-	uint8_t type : 2;
-	uint8_t security : 2;
+	enum ffa_memory_shareability shareability : 2;
+	enum ffa_memory_cacheability cacheability : 2;
+	enum ffa_memory_type type : 2;
+	enum ffa_memory_security security : 2;
 	uint8_t : 8;
 } ffa_memory_attributes_t;
+
+static_assert(sizeof(ffa_memory_attributes_t) == sizeof(uint16_t),
+	      "ffa_memory_attributes_t must be 16 bits wide");
 
 /* FF-A v1.1 EAC0 states bit [15:7] Must Be Zero. */
 #define FFA_MEMORY_ATTRIBUTES_MBZ_MASK 0xFF80U
@@ -890,6 +943,147 @@ static inline uint16_t ffa_partition_info_regs_get_desc_size(
 	return (args.arg2 >> 48);
 }
 
+/* Request flags for FFA_NS_RES_INFO_GET. */
+#define FFA_NS_RES_INFO_GET_REQ_START_FLAGS 0x00
+#define FFA_NS_RES_INFO_GET_REQ_CONT_FLAGS 0x10
+
+/* Flag used to determine a valid endpoint ID. */
+#define FFA_NS_RES_INFO_GET_VALID_EP_FLAG 0x01
+
+/**
+ * Address map descripter permissions for unprivileged and privileged
+ * access to the memory which includes read, write, and execute
+ * permissions.
+ */
+typedef uint8_t ffa_amd_permissions_t;
+
+/**
+ * The following has the permission encodings according to tables 13.63
+ * of the FF-A v1.3 ALP2 specification.
+ * It defines that:
+ * - lower 4 bits relate to unprivileged permissions.
+ * - upper 4 bits relate to privileged permissions.
+ */
+enum ffa_amd_permissions : uint8_t {
+	/* Unprivileged Read. */
+	UNPRIV_R = ((uint8_t)1 << 0),
+	/* Unprivileged Write. */
+	UNPRIV_W = ((uint8_t)1 << 1),
+	/* Unprivileged Execute. */
+	UNPRIV_X = ((uint8_t)1 << 2),
+	/* Unprivileged Write. */
+	UNPRIV_RES = ((uint8_t)1 << 3),
+	/* Privileged Read. */
+	PRIV_R = ((uint8_t)1 << 4),
+	/* Privileged Write */
+	PRIV_W = ((uint8_t)1 << 5),
+	/* Privileged Execute. */
+	PRIV_X = ((uint8_t)1 << 6),
+	/* Privileged Reserved. */
+	PRIV_RES = ((uint8_t)1 << 7),
+};
+
+#pragma pack(1)
+/**
+ * Resource Information Descriptor Header
+ * Section 13.13: FFA_NS_RES_INFO_GET - Table 13.61
+ */
+struct ffa_resource_info_desc_header {
+	uint32_t amd_size;
+	uint32_t amd_count;
+	uint32_t amd_offset;
+	uint32_t reserved;
+};
+
+/**
+ * Address Map Descriptor
+ * Section 13.13: FFA_NS_RES_INFO_GET - Table 13.62
+ */
+struct ffa_address_map_desc {
+	uint64_t base_address;
+	uint32_t page_count;
+	ffa_amd_permissions_t permissions;
+	ffa_id_t endpoint_id;
+	uint8_t flags;
+};
+#pragma pack()
+
+/* Flag used to determine the access type. */
+#define FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG 0x00
+#define FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG 0x01
+
+/* Max number of AMDs that will fit within a page. */
+#define FFA_NS_RES_INFO_GET_MAX_AMDS_PER_PAGE \
+	(FFA_PAGE_SIZE / sizeof(struct ffa_address_map_desc))
+
+static_assert(sizeof(struct ffa_address_map_desc) == 16,
+	      "Unexpected address map descriptor size\n");
+
+/**
+ * Frees all allocated fragments and resets the state
+ * information for FFA_NS_RES_INFO_GET.
+ */
+void ffa_ns_res_info_get_state_reset(void);
+
+/* FFA_NS_RES_INFO_GET flags register valid bitmask. */
+#define FFA_TARGET_ID_VALID_MASK (0x01)
+
+/**
+ * Helper function to determine if a valid endpoint ID
+ * was specified.
+ */
+static inline bool ffa_ns_res_info_get_endpoint_valid(struct ffa_value args)
+{
+	return (args.arg2 & FFA_TARGET_ID_VALID_MASK);
+}
+
+/**
+ * Acquire the target ID but only if the valid flag is set
+ * Section 13.13: FFA_NS_RES_INFO_GET - Table 13.58 - Register x1 - Bits[15:0]
+ */
+static inline ffa_id_t ffa_ns_res_info_get_target_id(struct ffa_value args)
+{
+	/* Endpoint ID is only valid if the ID valid flag is set. */
+	return (ffa_ns_res_info_get_endpoint_valid(args)) ? (args.arg1 & 0xFFFF)
+							  : 0;
+}
+
+/* FFA_NS_RES_INFO_GET flags field resource type bitmask. */
+#define FFA_NS_RESOURCE_TYPE_MASK (0x0C)
+
+/**
+ * Acquire the resource type
+ * Section 13.13: FFA_NS_RES_INFO_GET - Table 13.58 - Register x2 - Bits[3:2]
+ */
+static inline uint32_t ffa_ns_res_info_get_resource_type(struct ffa_value args)
+{
+	return (args.arg2 & FFA_NS_RESOURCE_TYPE_MASK);
+}
+
+/* FFA_NS_RES_INFO_GET flags field request type bitmask. */
+#define FFA_REQUEST_TYPE_MASK (0x10)
+
+/**
+ * Acquire the request type
+ * Section 13.13: FFA_NS_RES_INFO_GET - Table 13.58 - Register x2 - Bit[4]
+ */
+static inline uint8_t ffa_ns_res_info_get_request_type(struct ffa_value args)
+{
+	return (args.arg2 & FFA_REQUEST_TYPE_MASK);
+}
+
+static inline void ffa_ns_res_info_get_amd_init(
+	struct ffa_address_map_desc *amd, uint64_t base_address,
+	uint32_t page_count, ffa_amd_permissions_t permissions, ffa_id_t id,
+	uint8_t flags)
+{
+	amd->base_address = base_address;
+	amd->page_count = page_count;
+	amd->permissions = permissions;
+	amd->endpoint_id = id;
+	amd->flags = flags;
+}
+
 static inline ffa_memory_handle_t ffa_assemble_handle(uint32_t a1, uint32_t a2)
 {
 	return (uint64_t)a1 | (uint64_t)a2 << 32;
@@ -944,9 +1138,10 @@ static inline uint32_t ffa_feature_intid(struct ffa_value args)
  * Identifies FF-A framework messages. See sections 18.2 and 18.3 of v1.2 FF-A
  * specification.
  */
-enum ffa_framework_msg_func {
+enum ffa_framework_msg_func : uint32_t {
 	/* Power management framework messages. */
 	FFA_FRAMEWORK_MSG_PSCI_REQ = 0,
+	FFA_FRAMEWORK_MSG_PSCI_WARM_BOOT = 1,
 	FFA_FRAMEWORK_MSG_PSCI_RESP = 2,
 
 	/* The VM availability messages. */
@@ -1480,6 +1675,7 @@ static inline struct ffa_memory_access *ffa_memory_region_get_receiver(
 {
 	uint32_t memory_access_desc_size =
 		memory_region->memory_access_desc_size;
+	size_t offset;
 
 	if (receiver_index >= memory_region->receiver_count) {
 		return NULL;
@@ -1493,16 +1689,37 @@ static inline struct ffa_memory_access *ffa_memory_region_get_receiver(
 		return NULL;
 	}
 
-	/* Check we cannot use receivers offset to cause overflow. */
-	if (memory_region->receivers_offset !=
+	/* Receivers offset shouldn't overlap with header. */
+	if (memory_region->receivers_offset <
 	    sizeof(struct ffa_memory_region)) {
 		return NULL;
 	}
 
-	return (struct ffa_memory_access
-			*)((uint8_t *)memory_region +
-			   (size_t)memory_region->receivers_offset +
-			   (size_t)(receiver_index * memory_access_desc_size));
+	/*
+	 * First calculate the offset for the receiver in the array of
+	 * receivers.
+	 */
+	offset = (size_t)receiver_index * memory_access_desc_size;
+
+	/*
+	 * Check if there is a chance of overflow when calculating the receivers
+	 * offset.
+	 */
+	if (SIZE_MAX - offset < memory_region->receivers_offset) {
+		return NULL;
+	}
+
+	offset += memory_region->receivers_offset;
+
+	/*
+	 * Check for overflows at the last computation from the base of the
+	 * memory region.
+	 */
+	if (SIZE_MAX - offset < (uintptr_t)memory_region) {
+		return NULL;
+	}
+
+	return (struct ffa_memory_access *)((uint8_t *)memory_region + offset);
 }
 
 /**

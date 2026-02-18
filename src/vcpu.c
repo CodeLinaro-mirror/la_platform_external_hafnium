@@ -63,22 +63,28 @@ void vcpu_init(struct vcpu *vcpu, struct vm *vm)
 	sl_init(&vcpu->lock);
 	vcpu->regs_available = true;
 	vcpu->vm = vm;
-	vcpu->state = VCPU_STATE_OFF;
 	vcpu->direct_request_origin.is_ffa_req2 = false;
 	vcpu->direct_request_origin.vm_id = HF_INVALID_VM_ID;
 	vcpu->rt_model = RTM_SP_INIT;
 	list_init(&vcpu->timer_node);
 	list_init(&vcpu->ipi_list_node);
+
+	/*
+	 * After zero-initializing the vCPU, its state is VCPU_STATE_NULL.
+	 * Hence, no need to explicit set NULL state. We can directly
+	 * transition to VCPU_STATE_CREATED during cold boot.
+	 */
+	vcpu->state = VCPU_STATE_CREATED;
 }
 
 /**
  * Initialise the registers for the given vCPU and set the state to
- * VCPU_STATE_WAITING. The caller must hold the vCPU lock while calling this.
+ * VCPU_STATE_CREATED. The caller must hold the vCPU lock while calling this.
  */
-void vcpu_on(struct vcpu_locked vcpu, ipaddr_t entry, uintreg_t arg)
+void vcpu_prepare(struct vcpu_locked vcpu, ipaddr_t entry, uintreg_t arg)
 {
 	arch_regs_set_pc_arg(&vcpu.vcpu->regs, entry, arg);
-	vcpu.vcpu->state = VCPU_STATE_WAITING;
+	CHECK(vcpu_state_set(vcpu, VCPU_STATE_CREATED));
 }
 
 ffa_vcpu_index_t vcpu_index(const struct vcpu *vcpu)
@@ -95,10 +101,14 @@ ffa_vcpu_index_t vcpu_index(const struct vcpu *vcpu)
  * purposes of PSCI, because according to the PSCI specification (section
  * 5.7.1) a core is only considered to be off if it has been turned off
  * with a CPU_OFF call or hasn't yet been turned on with a CPU_ON call.
+ * Note that vCPU is considered to be off until it makes the transition
+ * to STARTING state.
  */
 bool vcpu_is_off(struct vcpu_locked vcpu)
 {
-	return (vcpu.vcpu->state == VCPU_STATE_OFF);
+	return (vcpu.vcpu->state == VCPU_STATE_OFF ||
+		vcpu.vcpu->state == VCPU_STATE_CREATED ||
+		vcpu.vcpu->state == VCPU_STATE_NULL);
 }
 
 /**
@@ -124,7 +134,7 @@ bool vcpu_secondary_reset_and_start(struct vcpu_locked vcpu_locked,
 		 * pCPU it is running on.
 		 */
 		arch_regs_reset(vcpu_locked.vcpu);
-		vcpu_on(vcpu_locked, entry, arg);
+		vcpu_prepare(vcpu_locked, entry, arg);
 	}
 
 	return vcpu_was_off;
@@ -353,7 +363,7 @@ void vcpu_set_running(struct vcpu_locked target_locked,
 	target_vcpu->regs_available = false;
 
 	/* We are about to resume target vCPU. */
-	target_vcpu->state = VCPU_STATE_RUNNING;
+	CHECK(vcpu_state_set(target_locked, VCPU_STATE_RUNNING));
 }
 
 void vcpu_enter_secure_interrupt_rtm(struct vcpu_locked vcpu_locked)
@@ -655,7 +665,7 @@ void vcpu_dir_req_set_state(struct vcpu_locked target_locked, bool is_ffa_req2,
 
 	assert(!target_vcpu->processing_managed_exit);
 
-	target_vcpu->state = VCPU_STATE_RUNNING;
+	CHECK(vcpu_state_set(target_locked, VCPU_STATE_RUNNING));
 	target_vcpu->regs_available = false;
 	target_vcpu->direct_request_origin.is_ffa_req2 = is_ffa_req2;
 	target_vcpu->direct_request_origin.vm_id = sender_vm_id;
@@ -676,8 +686,189 @@ void vcpu_dir_req_reset_state(struct vcpu_locked vcpu_locked)
 	/* Clear direct request origin vm_id and request type. */
 	vcpu->direct_request_origin.vm_id = HF_INVALID_VM_ID;
 	vcpu->direct_request_origin.is_framework = false;
+	vcpu_reset_mode(vcpu_locked);
+}
 
-	/* Reset runtime model and scheduling mode. */
-	vcpu->scheduling_mode = NONE;
-	vcpu->rt_model = RTM_NONE;
+static inline const char *vcpu_state_print_name(enum vcpu_state state)
+{
+	switch (state) {
+	case VCPU_STATE_OFF:
+		return "VCPU_STATE_OFF";
+	case VCPU_STATE_RUNNING:
+		return "VCPU_STATE_RUNNING";
+	case VCPU_STATE_WAITING:
+		return "VCPU_STATE_WAITING";
+	case VCPU_STATE_BLOCKED:
+		return "VCPU_STATE_BLOCKED";
+	case VCPU_STATE_PREEMPTED:
+		return "VCPU_STATE_PREEMPTED";
+	case VCPU_STATE_BLOCKED_INTERRUPT:
+		return "VCPU_STATE_BLOCKED_INTERRUPT";
+	case VCPU_STATE_ABORTED:
+		return "VCPU_STATE_ABORTED";
+	case VCPU_STATE_NULL:
+		return "VCPU_STATE_NULL";
+	case VCPU_STATE_STOPPED:
+		return "VCPU_STATE_STOPPED";
+	case VCPU_STATE_CREATED:
+		return "VCPU_STATE_CREATED";
+	case VCPU_STATE_STARTING:
+		return "VCPU_STATE_STARTING";
+	case VCPU_STATE_STOPPING:
+		return "VCPU_STATE_STOPPING";
+	}
+}
+
+static bool vcpu_is_valid_transition_from_starting_running_state(
+	enum vcpu_state to_state)
+{
+	switch (to_state) {
+	case VCPU_STATE_WAITING:
+	case VCPU_STATE_BLOCKED:
+	case VCPU_STATE_PREEMPTED:
+	case VCPU_STATE_ABORTED:
+	case VCPU_STATE_STOPPING:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool vcpu_is_valid_transition_from_stopping_state(
+	enum vcpu_state to_state)
+{
+	switch (to_state) {
+	case VCPU_STATE_WAITING:
+	case VCPU_STATE_BLOCKED:
+	case VCPU_STATE_PREEMPTED:
+	case VCPU_STATE_ABORTED:
+	case VCPU_STATE_STOPPED:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool vcpu_state_set(struct vcpu_locked vcpu_locked, enum vcpu_state to_state)
+{
+	struct vcpu *vcpu = vcpu_locked.vcpu;
+	enum vcpu_state from_state = vcpu->state;
+	bool ret;
+
+	/*
+	 * SPMC can turn off a vCPU, irrespective of the present state, when it
+	 * receives CPU_OFF power management message from SPMD.
+	 */
+	if (ffa_is_vm_id(vcpu->vm->id) || from_state == to_state ||
+	    to_state == VCPU_STATE_OFF) {
+		ret = true;
+		goto out;
+	}
+
+	switch (from_state) {
+	case VCPU_STATE_OFF:
+		/*
+		 * When a CPU is powered on after previously being powered down,
+		 * the pinned vCPU of an SP moves from OFF to CREATED before
+		 * transitioning to STARTING state.
+		 */
+		ret = (to_state == VCPU_STATE_STARTING ||
+		       to_state == VCPU_STATE_CREATED);
+		break;
+	case VCPU_STATE_NULL:
+		ret = (to_state == VCPU_STATE_CREATED);
+		break;
+	case VCPU_STATE_CREATED:
+		ret = (to_state == VCPU_STATE_STARTING);
+		break;
+	case VCPU_STATE_STARTING:
+	case VCPU_STATE_RUNNING:
+		ret = vcpu_is_valid_transition_from_starting_running_state(
+			to_state);
+		break;
+	case VCPU_STATE_STOPPING:
+		ret = vcpu_is_valid_transition_from_stopping_state(to_state);
+		break;
+	case VCPU_STATE_WAITING:
+		/*
+		 * A transition of vCPU from WAITING to ABORTED is legal. One
+		 * such scenario is when the endpoint was aborted.
+		 */
+		ret = (to_state == VCPU_STATE_RUNNING ||
+		       to_state == VCPU_STATE_OFF ||
+		       to_state == VCPU_STATE_ABORTED);
+		break;
+	case VCPU_STATE_BLOCKED:
+	case VCPU_STATE_BLOCKED_INTERRUPT:
+	case VCPU_STATE_PREEMPTED:
+		ret = (to_state == VCPU_STATE_RUNNING);
+		break;
+	case VCPU_STATE_ABORTED:
+		ret = (to_state == VCPU_STATE_NULL ||
+		       to_state == VCPU_STATE_STOPPED);
+		break;
+	case VCPU_STATE_STOPPED:
+		/*
+		 * A legacy SP will be put in ABORTED state by SPMC if it
+		 * encounters a fatal error in runtime.
+		 */
+		ret = (to_state == VCPU_STATE_CREATED ||
+		       to_state == VCPU_STATE_NULL ||
+		       to_state == VCPU_STATE_ABORTED);
+		break;
+	}
+out:
+	if (!ret) {
+		dlog_error(
+			"Partition %#x vCPU %u: transition from %s to %s "
+			"failed.\n",
+			vcpu->vm->id, (uint32_t)cpu_index(vcpu->cpu),
+			vcpu_state_print_name(from_state),
+			vcpu_state_print_name(to_state));
+	} else {
+		vcpu->state = to_state;
+	}
+
+	return ret;
+}
+
+/**
+ * Bootstrap an SP vCPU, either cold boot or restart.
+ */
+void vcpu_bootstrap(const struct vcpu_locked locked, struct cpu *cpu,
+		    bool set_phys_idx)
+{
+	struct vcpu *vcpu = locked.vcpu;
+
+	assert(vcpu != NULL);
+
+	/*
+	 * Set rt_model to RTM_SP_INIT and bind the vCPU to the given physical
+	 * CPU.
+	 */
+	vcpu->rt_model = RTM_SP_INIT;
+	vcpu->cpu = cpu;
+
+	/* Reset architectural registers*/
+	arch_regs_reset(vcpu);
+
+	/* Transition to STARTING state. Mark the registers as unavailable. */
+	CHECK(vcpu_state_set(locked, VCPU_STATE_STARTING));
+	vcpu->regs_available = false;
+
+	/* Set the designated GP register with the core linear id. */
+	if (set_phys_idx) {
+		vcpu_set_phys_core_idx(vcpu);
+	}
+
+	/* Set PC and argument to the secondary entry point. */
+	arch_regs_set_pc_arg(&vcpu->regs, vcpu->vm->secondary_ep, 0ULL);
+
+	/*
+	 * Boot information is passed by the SPMC to the SP's execution context
+	 * only on the primary CPU.
+	 */
+	if (cpu_index(cpu) == PRIMARY_CPU_IDX) {
+		vcpu_set_boot_info_gp_reg(vcpu);
+	}
 }

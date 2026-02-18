@@ -10,6 +10,7 @@
 
 #include "hf/arch/memcpy_trapped.h"
 #include "hf/arch/mm.h"
+#include "hf/arch/vm.h"
 
 #include "hf/addr.h"
 #include "hf/check.h"
@@ -511,7 +512,8 @@ static bool receiver_size_and_offset_valid_for_version(
 	switch (expected_ffa_version) {
 	case FFA_VERSION_1_1:
 	case FFA_VERSION_1_2:
-		return receivers_offset == sizeof(struct ffa_memory_region);
+	case FFA_VERSION_1_3:
+		return receivers_offset >= sizeof(struct ffa_memory_region);
 	default:
 		return false;
 	}
@@ -796,7 +798,7 @@ static struct ffa_value ffa_send_check_transition(
 	 * Memory cannot be zeroed during the lend/donate operation if the
 	 * sender only has RO access.
 	 */
-	if ((*orig_from_mode & MM_MODE_W) == 0 && zero == true) {
+	if ((*orig_from_mode & MM_MODE_W) == 0 && zero) {
 		dlog_verbose(
 			"Cannot zero memory when the sender doesn't have "
 			"write access\n");
@@ -1129,6 +1131,7 @@ static void ffa_region_group_commit_actions(struct vm_locked vm_locked,
 		 * unprotecting memory that it had protected before.
 		 */
 		CHECK(arch_memory_unprotect(pa_begin, pa_end));
+		[[fallthrough]];
 	case MAP_ACTION_COMMIT:
 		vm_identity_commit(vm_locked, pa_begin, pa_end, mode, ppool,
 				   NULL);
@@ -1474,7 +1477,7 @@ static struct ffa_value ffa_send_check_update(
 	uint32_t j;
 	mm_mode_t orig_from_mode;
 	mm_mode_t clean_mode;
-	mm_mode_t from_mode;
+	mm_mode_t from_mode = 0;
 	struct mpool local_page_pool;
 	struct ffa_value ret;
 	uint32_t constituents_total_page_count = 0;
@@ -1592,8 +1595,8 @@ static struct ffa_value ffa_send_check_update(
 		CHECK(ffa_region_group_identity_map(
 			      from_locked, fragments,
 			      fragment_constituent_counts, fragment_count,
-			      orig_from_mode, &local_page_pool,
-			      MAP_ACTION_COMMIT, NULL)
+			      orig_from_mode, &local_page_pool, map_action,
+			      NULL)
 			      .func == FFA_SUCCESS_32);
 		ret = ffa_error(FFA_NO_MEMORY);
 		goto out;
@@ -1655,7 +1658,7 @@ struct ffa_value ffa_retrieve_check_update(
 	 * Ensure the sender has write permissions if the memory needs to be
 	 * cleared.
 	 */
-	if ((sender_orig_mode & MM_MODE_W) == 0 && clear == true) {
+	if ((sender_orig_mode & MM_MODE_W) == 0 && clear) {
 		dlog_verbose(
 			"Cannot zero memory when the sender does not have "
 			"write access\n");
@@ -1758,7 +1761,7 @@ static struct ffa_value ffa_relinquish_check_update(
 {
 	mm_mode_t orig_from_mode;
 	mm_mode_t clearing_mode;
-	mm_mode_t from_mode;
+	mm_mode_t from_mode = 0;
 	struct mpool local_page_pool;
 	struct ffa_value ret;
 	enum ffa_map_action map_action;
@@ -1897,6 +1900,16 @@ struct ffa_value ffa_memory_send_complete(
 
 	share_state->sending_complete = true;
 	dlog_verbose("%s: marked sending complete.\n", __func__);
+
+	/*
+	 * If the caller is from the NWd, reset the state for
+	 * ffa_ns_res_info_get. This will free all current data, if
+	 * any, and cause an ABORT for any ongoing transactions.
+	 * This is because any current data is now considered stale.
+	 */
+	if (!ffa_is_vm_id(from_locked.vm->id)) {
+		ffa_ns_res_info_get_state_reset();
+	}
 
 	return ffa_mem_success(share_state->memory_region->handle);
 }
@@ -2558,117 +2571,47 @@ static void ffa_memory_retrieve_complete(
 	}
 }
 
-/**
- * Initialises the given memory region descriptor to be used for an
- * `FFA_MEM_RETRIEVE_RESP`, including the given constituents for the first
- * fragment.
- * The memory region descriptor is initialized according to retriever's
- * FF-A version.
- *
- * Returns true on success, or false if the given constituents won't all fit in
- * the first fragment.
- */
-static bool ffa_retrieved_memory_region_init(
-	void *response, enum ffa_version ffa_version, size_t response_max_size,
-	ffa_id_t sender, ffa_memory_attributes_t attributes,
-	ffa_memory_region_flags_t flags, ffa_memory_handle_t handle,
-	ffa_memory_access_permissions_t permissions,
-	struct ffa_memory_access *receivers, size_t receiver_count,
-	uint32_t memory_access_desc_size, uint32_t page_count,
-	uint32_t total_constituent_count,
-	const struct ffa_memory_region_constituent constituents[],
-	uint32_t fragment_constituent_count, uint32_t *total_length,
-	uint32_t *fragment_length)
+static inline uint32_t ffa_get_version_memory_access_desc_size(
+	enum ffa_version caller_version)
 {
-	struct ffa_composite_memory_region *composite_memory_region;
-	uint32_t i;
-	uint32_t composite_offset;
-	uint32_t constituents_offset;
+	uint32_t memory_access_desc_size = 0;
 
-	assert(response != NULL);
-
-	if (ffa_version == FFA_VERSION_1_0) {
-		struct ffa_memory_region_v1_0 *retrieve_response =
-			(struct ffa_memory_region_v1_0 *)response;
-		struct ffa_memory_access_v1_0 *receiver;
-
-		ffa_memory_region_init_header_v1_0(retrieve_response, sender,
-						   attributes, flags, handle, 0,
-						   receiver_count);
-
-		receiver = (struct ffa_memory_access_v1_0 *)
-				   retrieve_response->receivers;
-		receiver_count = retrieve_response->receiver_count;
-
-		for (uint32_t i = 0; i < receiver_count; i++) {
-			ffa_id_t receiver_id =
-				receivers[i].receiver_permissions.receiver;
-			ffa_memory_receiver_flags_t recv_flags =
-				receivers[i].receiver_permissions.flags;
-
-			/*
-			 * Initialized here as in memory retrieve responses we
-			 * currently expect one borrower to be specified.
-			 */
-			ffa_memory_access_init_v1_0(
-				receiver, receiver_id, permissions.data_access,
-				permissions.instruction_access, recv_flags);
-		}
-
-		composite_offset =
-			sizeof(struct ffa_memory_region_v1_0) +
-			receiver_count * sizeof(struct ffa_memory_access_v1_0);
-		receiver->composite_memory_region_offset = composite_offset;
-
-		composite_memory_region = ffa_memory_region_get_composite_v1_0(
-			retrieve_response, 0);
-	} else {
-		struct ffa_memory_region *retrieve_response =
-			(struct ffa_memory_region *)response;
-		struct ffa_memory_access *retrieve_response_receivers;
-
-		ffa_memory_region_init_header(
-			retrieve_response, sender, attributes, flags, handle, 0,
-			receiver_count, memory_access_desc_size);
-
-		/*
-		 * Note that `sizeof(struct_ffa_memory_region)` and
-		 * `sizeof(struct ffa_memory_access)` must both be multiples of
-		 * 16 (as verified by the asserts in `ffa_memory.c`, so it is
-		 * guaranteed that the offset we calculate here is aligned to a
-		 * 64-bit boundary and so 64-bit values can be copied without
-		 * alignment faults.
-		 */
-		composite_offset =
-			retrieve_response->receivers_offset +
-			(uint32_t)(receiver_count *
-				   retrieve_response->memory_access_desc_size);
-
-		retrieve_response_receivers =
-			ffa_memory_region_get_receiver(retrieve_response, 0);
-		assert(retrieve_response_receivers != NULL);
-
-		/*
-		 * Initialized here as in memory retrieve responses we currently
-		 * expect one borrower to be specified.
-		 */
-		memcpy_s(retrieve_response_receivers,
-			 sizeof(struct ffa_memory_access) * receiver_count,
-			 receivers,
-			 sizeof(struct ffa_memory_access) * receiver_count);
-
-		retrieve_response_receivers->composite_memory_region_offset =
-			composite_offset;
-
-		composite_memory_region =
-			ffa_memory_region_get_composite(retrieve_response, 0);
+	switch (caller_version) {
+	case FFA_VERSION_1_2:
+	case FFA_VERSION_1_3:
+		memory_access_desc_size = sizeof(struct ffa_memory_access);
+		break;
+	case FFA_VERSION_1_0:
+	case FFA_VERSION_1_1:
+		memory_access_desc_size = sizeof(struct ffa_memory_access_v1_0);
+		break;
 	}
 
-	assert(composite_memory_region != NULL);
+	return memory_access_desc_size;
+}
 
-	composite_memory_region->page_count = page_count;
-	composite_memory_region->constituent_count = total_constituent_count;
-	composite_memory_region->reserved_0 = 0;
+/**
+ * Initialises the ffa_composite_memory_region for the descriptor of a retrieve
+ * response message.
+ * It also computes total_length and fragment_length.
+ * Returns false, in case the operation doesn't fit the memory assigned to the
+ * descriptor.
+ */
+static inline bool ffa_retrieve_resp_composite_init_and_lengths(
+	struct ffa_composite_memory_region *composite,
+	const struct ffa_memory_region_constituent constituents[],
+	uint32_t fragment_constituent_count, uint32_t composite_offset,
+	uint32_t page_count, uint32_t constituent_count,
+	uint32_t response_max_size, uint32_t *total_length,
+	uint32_t *fragment_length)
+{
+	uint32_t constituents_offset;
+
+	assert(composite != NULL);
+
+	composite->page_count = page_count;
+	composite->constituent_count = constituent_count;
+	composite->reserved_0 = 0;
 
 	constituents_offset =
 		composite_offset + sizeof(struct ffa_composite_memory_region);
@@ -2679,14 +2622,14 @@ static bool ffa_retrieved_memory_region_init(
 		return false;
 	}
 
-	for (i = 0; i < fragment_constituent_count; ++i) {
-		composite_memory_region->constituents[i] = constituents[i];
+	for (size_t i = 0; i < fragment_constituent_count; ++i) {
+		composite->constituents[i] = constituents[i];
 	}
 
 	if (total_length != NULL) {
 		*total_length =
 			constituents_offset +
-			composite_memory_region->constituent_count *
+			composite->constituent_count *
 				sizeof(struct ffa_memory_region_constituent);
 	}
 	if (fragment_length != NULL) {
@@ -2697,6 +2640,410 @@ static bool ffa_retrieved_memory_region_init(
 	}
 
 	return true;
+}
+
+/**
+ * Initialises the given memory region descriptor to be used for an
+ * `FFA_MEM_RETRIEVE_RESP`, for the hypervisor retrieve request.
+ * It includes the given constituents for the first fragment.
+ * The memory region descriptor is initialized according to retriever's
+ * FF-A version.
+ *
+ * Returns true on success, or false if the given constituents won't all fit in
+ * the first fragment.
+ */
+static bool ffa_hypervisor_retrieve_response_init(
+	void *response, size_t response_max_size,
+	struct ffa_memory_region *sender_memory_region,
+	enum ffa_version caller_version,
+	const struct ffa_memory_region_constituent constituents[],
+	uint32_t fragment_constituent_count, uint32_t *total_length,
+	uint32_t *fragment_length)
+{
+	struct ffa_composite_memory_region *composite_memory_region;
+	uint32_t composite_offset;
+	ffa_id_t sender;
+	uint32_t receiver_count;
+	uint32_t memory_access_desc_size =
+		ffa_get_version_memory_access_desc_size(caller_version);
+
+	ffa_memory_region_flags_t flags;
+	ffa_memory_handle_t handle;
+	struct ffa_memory_access *sender_receivers;
+	struct ffa_composite_memory_region *sender_region_composite;
+	ffa_memory_attributes_t attributes;
+
+	struct ffa_memory_region_v1_0 *retrieve_response_v1_0;
+	struct ffa_memory_region *retrieve_response;
+
+	assert(response != NULL);
+	assert(sender_memory_region != NULL);
+	assert(total_length != NULL);
+	assert(fragment_length != NULL);
+
+	/* Prepare common data from sender's memory region descriptor. */
+	sender = sender_memory_region->sender;
+	flags = sender_memory_region->flags;
+	handle = sender_memory_region->handle;
+	attributes = sender_memory_region->attributes;
+
+	sender_receivers =
+		ffa_memory_region_get_receiver(sender_memory_region, 0);
+
+	sender_region_composite =
+		ffa_memory_region_get_composite(sender_memory_region, 0);
+
+	receiver_count = sender_memory_region->receiver_count;
+
+	/* Prepare common data from receiver's information. */
+	assert(response != NULL);
+
+	/*
+	 * - FF-A v1.1 the field memory_access_desc_size was introduced in the
+	 * header.
+	 * - FF-A v1.0 the header initialisation code requires its own code.
+	 */
+	if (caller_version == FFA_VERSION_1_0) {
+		retrieve_response_v1_0 =
+			(struct ffa_memory_region_v1_0 *)response;
+
+		ffa_memory_region_init_header_v1_0(retrieve_response_v1_0,
+						   sender, attributes, flags,
+						   handle, 0, receiver_count);
+	} else {
+		retrieve_response = (struct ffa_memory_region *)response;
+
+		ffa_memory_region_init_header(
+			retrieve_response, sender, attributes, flags, handle, 0,
+			receiver_count, memory_access_desc_size);
+	}
+
+	/*
+	 * Prepare the memory access descriptors.
+	 * For FF-A v1.1 or v1.0, use the `struct ffa_memory_access_v1_0`
+	 */
+	if (caller_version <= FFA_VERSION_1_1) {
+		struct ffa_memory_access_v1_0 *receivers_v1_0;
+
+		/*
+		 * Set receiver pointer to the correct offset, according to
+		 * descriptor header that was used.
+		 */
+		switch (caller_version) {
+		case FFA_VERSION_1_0:
+			assert(retrieve_response_v1_0 != NULL);
+
+			receivers_v1_0 =
+				(struct ffa_memory_access_v1_0 *)
+					retrieve_response_v1_0->receivers;
+			break;
+		case FFA_VERSION_1_1:
+			assert(retrieve_response != NULL);
+			receivers_v1_0 = (struct ffa_memory_access_v1_0 *)
+				ffa_memory_region_get_receiver(
+					retrieve_response, 0);
+			break;
+		default:
+			panic("%s: unexpected caller version in\n", __func__);
+		}
+
+		assert(sender_receivers != NULL);
+
+		composite_offset =
+			sizeof(struct ffa_memory_region_v1_0) +
+			receiver_count * sizeof(struct ffa_memory_access_v1_0);
+
+		/*
+		 * Loop through the receivers in the memory region cached from
+		 * sender.and report their information in the hyervisor retrieve
+		 * response.
+		 */
+		for (uint32_t i = 0; i < receiver_count; i++) {
+			ffa_id_t receiver_id =
+				sender_receivers[i]
+					.receiver_permissions.receiver;
+			ffa_memory_receiver_flags_t recv_flags =
+				sender_receivers[i].receiver_permissions.flags;
+			/*
+			 * Use the granted permissions is this is partition
+			 * retrieve. Otherwise, report permissions provided by
+			 * the sender.
+			 */
+			ffa_memory_access_permissions_t *current_permissions =
+				&sender_receivers[i]
+					 .receiver_permissions.permissions;
+
+			struct ffa_memory_access_v1_0 *current_receiver =
+				&receivers_v1_0[i];
+
+			assert(current_permissions != NULL);
+
+			/*
+			 * Initialized here as in memory retrieve
+			 * responses we currently expect one borrower to
+			 * be specified.
+			 */
+			ffa_memory_access_init_v1_0(
+				current_receiver, receiver_id,
+				current_permissions->data_access,
+				current_permissions->instruction_access,
+				recv_flags, composite_offset);
+		}
+
+		switch (caller_version) {
+		case FFA_VERSION_1_0:
+			composite_memory_region =
+				ffa_memory_region_get_composite_v1_0(
+					retrieve_response_v1_0, 0);
+			break;
+		case FFA_VERSION_1_1:
+			composite_memory_region =
+				ffa_memory_region_get_composite(
+					retrieve_response, 0);
+			break;
+		default:
+			panic("%s: Invalid version at this stage.\n", __func__);
+		}
+
+	} else {
+		assert(retrieve_response != NULL);
+
+		/*
+		 * Note that `sizeof(struct_ffa_memory_region)` and
+		 * `sizeof(struct ffa_memory_access)` must both be multiples of
+		 * 16 (as verified by the asserts in `ffa_memory.c`, so it is
+		 * guaranteed that the offset we calculate here is aligned to a
+		 * 64-bit boundary and so 64-bit values can be copied without
+		 * alignment faults.
+		 */
+		composite_offset = retrieve_response->receivers_offset +
+				   (receiver_count * memory_access_desc_size);
+
+		assert(sender_receivers != NULL);
+
+		/*
+		 * Loop through the receivers in the memory region cached from
+		 * sender.and report their information in the hyervisor retrieve
+		 * response.
+		 */
+
+		for (uint32_t i = 0; i < receiver_count; i++) {
+			ffa_id_t receiver_id =
+				sender_receivers[i]
+					.receiver_permissions.receiver;
+			ffa_memory_receiver_flags_t recv_flags =
+				sender_receivers[i].receiver_permissions.flags;
+			struct ffa_memory_access_impdef *impdef =
+				&sender_receivers[i].impdef;
+			ffa_memory_access_permissions_t *current_permissions =
+				&sender_receivers[i]
+					 .receiver_permissions.permissions;
+
+			/* Prepare pointer to write receiver's information. */
+			struct ffa_memory_access *current_receiver =
+				ffa_memory_region_get_receiver(
+					retrieve_response, i);
+
+			assert(current_receiver != NULL);
+
+			assert(current_permissions != NULL);
+
+			/*
+			 * Initialized here as in memory retrieve responses we
+			 * currently expect one borrower to be specified.
+			 */
+			ffa_memory_access_init(
+				current_receiver, receiver_id,
+				current_permissions->data_access,
+				current_permissions->instruction_access,
+				recv_flags, impdef);
+			current_receiver->composite_memory_region_offset =
+				composite_offset;
+		}
+
+		composite_memory_region =
+			ffa_memory_region_get_composite(retrieve_response, 0);
+	}
+
+	return ffa_retrieve_resp_composite_init_and_lengths(
+		composite_memory_region, constituents,
+		fragment_constituent_count, composite_offset,
+		sender_region_composite->page_count,
+		sender_region_composite->constituent_count, response_max_size,
+		total_length, fragment_length);
+}
+
+/**
+ * This helper aids preparing the memory retrieve response for a partitions
+ * FF-A memory retrieve request.
+ * It leverages the memory region descriptor cached to extract the general
+ * information, receives the receiver structure and granted permissions from all
+ * checks done in the handling of FF-A memory retrieve request. It computes the
+ * fragment length and total length.
+ */
+static bool ffa_partition_retrieve_response_init(
+	void *response, enum ffa_version caller_version,
+	size_t response_max_size,
+	struct ffa_memory_region *sender_memory_region,
+	ffa_memory_attributes_t attributes,
+	ffa_memory_access_permissions_t granted_permissions,
+	struct ffa_memory_access *retrieve_receiver,
+	const struct ffa_memory_region_constituent constituents[],
+	uint32_t fragment_constituent_count, uint32_t *total_length,
+	uint32_t *fragment_length)
+{
+	struct ffa_composite_memory_region *composite_memory_region;
+	uint32_t composite_offset;
+	ffa_id_t sender;
+
+	ffa_memory_region_flags_t flags;
+	ffa_memory_handle_t handle;
+	ffa_id_t receiver_id;
+	ffa_memory_receiver_flags_t recv_flags;
+	struct ffa_composite_memory_region *sender_region_composite;
+	uint32_t memory_access_desc_size =
+		ffa_get_version_memory_access_desc_size(caller_version);
+
+	struct ffa_memory_region_v1_0 *retrieve_response_v1_0;
+	struct ffa_memory_region *retrieve_response;
+
+	assert(response != NULL);
+	assert(retrieve_receiver != NULL);
+	assert(sender_memory_region != NULL);
+
+	/* Prepare common data from sender's memory region descriptor. */
+	sender = sender_memory_region->sender;
+	flags = sender_memory_region->flags;
+	handle = sender_memory_region->handle;
+
+	sender_region_composite =
+		ffa_memory_region_get_composite(sender_memory_region, 0);
+
+	/* Prepare common data from receiver's information. */
+	receiver_id = retrieve_receiver->receiver_permissions.receiver;
+	recv_flags = retrieve_receiver->receiver_permissions.flags;
+
+	/*
+	 * - FF-A v1.1 the field memory_access_desc_size was introduced in the
+	 * header.
+	 * - FF-A v1.0 the header initialisation code requires its own code.
+	 */
+	if (caller_version == FFA_VERSION_1_0) {
+		retrieve_response_v1_0 =
+			(struct ffa_memory_region_v1_0 *)response;
+
+		ffa_memory_region_init_header_v1_0(retrieve_response_v1_0,
+						   sender, attributes, flags,
+						   handle, 0, 1);
+	} else {
+		retrieve_response = (struct ffa_memory_region *)response;
+
+		ffa_memory_region_init_header(retrieve_response, sender,
+					      attributes, flags, handle, 0, 1,
+					      memory_access_desc_size);
+	}
+
+	/* Prepare the response based on the version of the partition. */
+	if (caller_version <= FFA_VERSION_1_1) {
+		struct ffa_memory_access_v1_0 *receivers_v1_0;
+
+		/*
+		 * Set receiver pointer to the correct offset, according to
+		 * descriptor header that was used.
+		 */
+		switch (caller_version) {
+		case FFA_VERSION_1_0:
+			assert(retrieve_response_v1_0 != 0);
+
+			receivers_v1_0 =
+				(struct ffa_memory_access_v1_0 *)
+					retrieve_response_v1_0->receivers;
+			break;
+		case FFA_VERSION_1_1:
+			assert(retrieve_response != NULL);
+
+			receivers_v1_0 = (struct ffa_memory_access_v1_0 *)
+				ffa_memory_region_get_receiver(
+					retrieve_response, 0);
+			break;
+		default:
+			panic("%s: unexpected caller version in\n", __func__);
+		}
+
+		assert(receivers_v1_0 != NULL);
+
+		composite_offset = sizeof(struct ffa_memory_region_v1_0) +
+				   sizeof(struct ffa_memory_access_v1_0);
+
+		/*
+		 * Initialized here as in memory retrieve responses we currently
+		 * expect one borrower to be specified.
+		 */
+		ffa_memory_access_init_v1_0(
+			receivers_v1_0, receiver_id,
+			granted_permissions.data_access,
+			granted_permissions.instruction_access, recv_flags,
+			composite_offset);
+
+		switch (caller_version) {
+		case FFA_VERSION_1_0:
+			composite_memory_region =
+				ffa_memory_region_get_composite_v1_0(
+					retrieve_response_v1_0, 0);
+			break;
+		case FFA_VERSION_1_1:
+			composite_memory_region =
+				ffa_memory_region_get_composite(
+					retrieve_response, 0);
+			break;
+		default:
+			panic("%s: Invalid version at this stage.\n", __func__);
+		}
+	} else {
+		struct ffa_memory_access *receiver;
+		struct ffa_memory_access_impdef *impdef;
+
+		assert(retrieve_response != NULL);
+
+		impdef = &retrieve_receiver->impdef;
+
+		receiver = ffa_memory_region_get_receiver(retrieve_response, 0);
+
+		/*
+		 * Note that `sizeof(struct_ffa_memory_region)` and
+		 * `sizeof(struct ffa_memory_access)` must both be multiples of
+		 * 16 (as verified by the asserts in `ffa_memory.c`, so it is
+		 * guaranteed that the offset we calculate here is aligned to a
+		 * 64-bit boundary and so 64-bit values can be copied without
+		 * alignment faults.
+		 */
+		composite_offset = retrieve_response->receivers_offset +
+				   retrieve_response->memory_access_desc_size;
+		/*
+		 * Initialized here as in memory retrieve responses we
+		 * currently expect one borrower to be specified.
+		 */
+		ffa_memory_access_init(receiver, receiver_id,
+				       granted_permissions.data_access,
+				       granted_permissions.instruction_access,
+				       recv_flags, impdef);
+
+		/*
+		 * Initialized here as in memory retrieve responses we
+		 * currently expect one borrower to be specified.
+		 */
+		receiver->composite_memory_region_offset = composite_offset;
+
+		composite_memory_region =
+			ffa_memory_region_get_composite(retrieve_response, 0);
+	}
+
+	return ffa_retrieve_resp_composite_init_and_lengths(
+		composite_memory_region, constituents,
+		fragment_constituent_count, composite_offset,
+		sender_region_composite->page_count,
+		sender_region_composite->constituent_count, response_max_size,
+		total_length, fragment_length);
 }
 
 /**
@@ -2714,7 +3061,8 @@ static struct ffa_value ffa_memory_retrieve_is_memory_access_valid(
 	enum ffa_data_access requested_data_access,
 	enum ffa_instruction_access sent_instruction_access,
 	enum ffa_instruction_access requested_instruction_access,
-	ffa_memory_access_permissions_t *permissions, bool multiple_borrowers)
+	ffa_memory_access_permissions_t *permissions, bool multiple_borrowers,
+	mm_mode_t sender_orig_mode)
 {
 	switch (sent_data_access) {
 	case FFA_DATA_ACCESS_NOT_SPECIFIED:
@@ -2726,7 +3074,7 @@ static struct ffa_value ffa_memory_retrieve_is_memory_access_valid(
 			}
 			break;
 		}
-		/* Intentional fall-through. */
+		[[fallthrough]];
 	case FFA_DATA_ACCESS_RO:
 		if (requested_data_access == FFA_DATA_ACCESS_NOT_SPECIFIED ||
 		    requested_data_access == FFA_DATA_ACCESS_RO) {
@@ -2782,18 +3130,38 @@ static struct ffa_value ffa_memory_retrieve_is_memory_access_valid(
 			}
 			break;
 		}
-		/* Fall through if the operation targets a single borrower. */
+		[[fallthrough]];
 	case FFA_MEM_DONATE_64:
 	case FFA_MEM_DONATE_32:
-		if (!multiple_borrowers &&
-		    requested_instruction_access ==
+		if (!multiple_borrowers) {
+			if (requested_instruction_access ==
 			    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED) {
-			dlog_verbose(
-				"%s: for lend/donate with single borrower "
-				"instruction permissions must be speficified "
-				"by borrower\n",
-				__func__);
-			return ffa_error(FFA_INVALID_PARAMETERS);
+				dlog_verbose(
+					"%s: for lend/donate with single "
+					"borrower instruction permissions must "
+					"be speficified by borrower\n",
+					__func__);
+				return ffa_error(FFA_INVALID_PARAMETERS);
+			}
+
+			/*
+			 * In a memory lend/donate when the memory is NS, SP
+			 * shall not be able to use X permissions.
+			 * If the update to the PAS address space is supported
+			 * then X permissions is allowed, as it will be changed
+			 * to Secure memory.
+			 */
+			if ((sender_orig_mode &
+			     ffa_memory_get_other_world_mode()) != 0U &&
+			    !arch_memory_protect_is_supported() &&
+			    requested_instruction_access ==
+				    FFA_INSTRUCTION_ACCESS_X) {
+				dlog_verbose(
+					"%s: X permissions is not permitted in "
+					"NS memory.\n",
+					__func__);
+				return ffa_error(FFA_INVALID_PARAMETERS);
+			}
 		}
 		break;
 	default:
@@ -2814,6 +3182,7 @@ static struct ffa_value ffa_memory_retrieve_is_memory_access_valid(
 		 * Fall through if requested permissions are less
 		 * permissive than those provided by the sender.
 		 */
+		[[fallthrough]];
 	case FFA_INSTRUCTION_ACCESS_NX:
 		if (requested_instruction_access ==
 			    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED ||
@@ -2848,12 +3217,14 @@ static struct ffa_value ffa_memory_retrieve_is_memory_access_valid(
  * - If set returns FFA_SUCCESS if the descriptor contains the permissions
  *   to the caller of FFA_MEM_RETRIEVE_REQ and they are valid. Other permissions
  *   are ignored, if provided.
+ * - Outputs permissions and receiver's memory access descriptor.
  */
 static struct ffa_value ffa_memory_retrieve_validate_memory_access_list(
 	struct ffa_memory_region *memory_region,
 	struct ffa_memory_region *retrieve_request, ffa_id_t to_vm_id,
 	ffa_memory_access_permissions_t *permissions,
-	struct ffa_memory_access **receiver_ret, uint32_t func_id)
+	struct ffa_memory_access **receiver_ret, uint32_t func_id,
+	mm_mode_t sender_orig_mode)
 {
 	uint32_t retrieve_receiver_index;
 	bool bypass_multi_receiver_check =
@@ -2905,7 +3276,7 @@ static struct ffa_value ffa_memory_retrieve_validate_memory_access_list(
 		ffa_id_t current_receiver_id =
 			retrieve_request_receiver->receiver_permissions
 				.receiver;
-		struct ffa_memory_access *receiver;
+		struct ffa_memory_access *sender_descriptor_receiver;
 		uint32_t mem_region_receiver_index;
 		bool permissions_RO;
 		bool clear_memory_flags;
@@ -2947,27 +3318,32 @@ static struct ffa_value ffa_memory_retrieve_validate_memory_access_list(
 
 		if (mem_region_receiver_index ==
 		    memory_region->receiver_count) {
-			dlog_verbose("%s: receiver %x not found\n", __func__,
-				     current_receiver_id);
+			dlog_verbose(
+				"%s: receiver %x not found in descriptor from "
+				"the memory sender\n",
+				__func__, current_receiver_id);
 			return ffa_error(FFA_DENIED);
 		}
 
-		receiver = ffa_memory_region_get_receiver(
+		sender_descriptor_receiver = ffa_memory_region_get_receiver(
 			memory_region, mem_region_receiver_index);
-		assert(receiver != NULL);
+		assert(sender_descriptor_receiver != NULL);
 
-		sent_permissions = receiver->receiver_permissions.permissions;
+		sent_permissions = sender_descriptor_receiver
+					   ->receiver_permissions.permissions;
 
 		if (found_to_id) {
 			retrieve_receiver_index = i;
 
-			*receiver_ret = receiver;
+			*receiver_ret = sender_descriptor_receiver;
 		}
 
 		/*
 		 * Check if retrieve request memory access list is valid:
 		 * - The retrieve request complies with the specification.
 		 * - Permissions are within those specified by the sender.
+		 * - Update `permissions` with the permissions to set in the
+		 *   retriever's PTs.
 		 */
 		ret = ffa_memory_retrieve_is_memory_access_valid(
 			func_id, sent_permissions.data_access,
@@ -2975,7 +3351,7 @@ static struct ffa_value ffa_memory_retrieve_validate_memory_access_list(
 			sent_permissions.instruction_access,
 			requested_permissions.instruction_access,
 			found_to_id ? permissions : NULL,
-			region_receiver_count > 1);
+			region_receiver_count > 1, sender_orig_mode);
 
 		if (ret.func != FFA_SUCCESS_32) {
 			return ret;
@@ -3009,17 +3385,19 @@ static struct ffa_value ffa_memory_retrieve_validate_memory_access_list(
 		    ffa_version_from_memory_access_desc_size(
 			    retrieve_request->memory_access_desc_size) >=
 			    FFA_VERSION_1_2) {
-			if (receiver->impdef.val[0] !=
+			if (sender_descriptor_receiver->impdef.val[0] !=
 				    retrieve_request_receiver->impdef.val[0] ||
-			    receiver->impdef.val[1] !=
+			    sender_descriptor_receiver->impdef.val[1] !=
 				    retrieve_request_receiver->impdef.val[1]) {
 				dlog_verbose(
 					"Impdef value in memory send does not "
 					"match retrieve request value send "
 					"value %#lx %#lx retrieve request "
 					"value %#lx %#lx\n",
-					receiver->impdef.val[0],
-					receiver->impdef.val[1],
+					sender_descriptor_receiver->impdef
+						.val[0],
+					sender_descriptor_receiver->impdef
+						.val[1],
 					retrieve_request_receiver->impdef
 						.val[0],
 					retrieve_request_receiver->impdef
@@ -3305,19 +3683,20 @@ static struct ffa_value ffa_partition_retrieve_request(
 	ffa_memory_access_permissions_t permissions = {0};
 	mm_mode_t memory_to_mode;
 	struct ffa_value ret;
-	struct ffa_composite_memory_region *composite;
 	uint32_t total_length;
 	uint32_t fragment_length;
 	ffa_id_t receiver_id = to_locked.vm->id;
 	bool is_retrieve_complete = false;
-	const uint64_t memory_access_desc_size =
-		retrieve_request->memory_access_desc_size;
 	uint32_t receiver_index;
 	struct ffa_memory_access *receiver;
-	ffa_memory_handle_t handle = retrieve_request->handle;
+	ffa_memory_handle_t handle;
 	ffa_memory_attributes_t attributes = {0};
 	mm_mode_t retrieve_mode = 0;
 	struct ffa_memory_region *memory_region = share_state->memory_region;
+
+	assert(retrieve_request != NULL);
+
+	handle = retrieve_request->handle;
 
 	if (!share_state->sending_complete) {
 		dlog_verbose(
@@ -3325,6 +3704,13 @@ static struct ffa_value ffa_partition_retrieve_request(
 			"retrieve.\n",
 			handle);
 		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	if (share_state->deferred_reclaim_pending) {
+		dlog_verbose(
+			"Memory region marked for deferred reclaim. Denying "
+			"retrieve.\n");
+		return ffa_error(FFA_DENIED);
 	}
 
 	/*
@@ -3348,7 +3734,8 @@ static struct ffa_value ffa_partition_retrieve_request(
 	 */
 	ret = ffa_memory_retrieve_validate_memory_access_list(
 		memory_region, retrieve_request, receiver_id, &permissions,
-		&receiver, share_state->share_func);
+		&receiver, share_state->share_func,
+		share_state->sender_orig_mode);
 	if (ret.func != FFA_SUCCESS_32) {
 		return ret;
 	}
@@ -3392,12 +3779,6 @@ static struct ffa_value ffa_partition_retrieve_request(
 	CHECK(ffa_setup_acquire_receiver_rx(to_locked, &ret));
 
 	/*
-	 * Copy response to RX buffer of caller and deliver the message.
-	 * This must be done before the share_state is (possibly) freed.
-	 */
-	composite = ffa_memory_region_get_composite(memory_region, 0);
-
-	/*
 	 * Set the security state in the memory retrieve response attributes
 	 * if specified by the target mode.
 	 */
@@ -3408,14 +3789,9 @@ static struct ffa_value ffa_partition_retrieve_request(
 	 * Constituents which we received in the first fragment should
 	 * always fit in the first fragment we are sending, because the
 	 * header is the same size in both cases and we have a fixed
-	 * message buffer size. So `ffa_retrieved_memory_region_init`
+	 * message buffer size. So `ffa_partition_retrieve_response_init`
 	 * should never fail.
-	 */
-
-	/* Provide the permissions that had been provided. */
-	receiver->receiver_permissions.permissions = permissions;
-
-	/*
+	 *
 	 * Prepare the memory region descriptor for the retrieve response.
 	 * Provide the pointer to the receiver tracked in the share state
 	 * structures.
@@ -3425,11 +3801,9 @@ static struct ffa_value ffa_partition_retrieve_request(
 	 * prepare the retrieve response before copying it to the RX buffer of
 	 * the caller.
 	 */
-	CHECK(ffa_retrieved_memory_region_init(
+	CHECK(ffa_partition_retrieve_response_init(
 		retrieve_request, to_locked.vm->ffa_version, HF_MAILBOX_SIZE,
-		memory_region->sender, attributes, memory_region->flags, handle,
-		permissions, receiver, 1, memory_access_desc_size,
-		composite->page_count, composite->constituent_count,
+		memory_region, attributes, permissions, receiver,
 		share_state->fragments[0],
 		share_state->fragment_constituent_counts[0], &total_length,
 		&fragment_length));
@@ -3465,36 +3839,19 @@ static struct ffa_value ffa_hypervisor_retrieve_request(
 	struct ffa_memory_region *retrieve_request)
 {
 	struct ffa_value ret;
-	struct ffa_composite_memory_region *composite;
 	uint32_t total_length;
 	uint32_t fragment_length;
-	ffa_memory_attributes_t attributes;
-	uint64_t memory_access_desc_size;
 	struct ffa_memory_region *memory_region;
-	struct ffa_memory_access *receiver;
-	ffa_memory_handle_t handle = retrieve_request->handle;
 
 	memory_region = share_state->memory_region;
 
 	assert(to_locked.vm->id == HF_HYPERVISOR_VM_ID);
 
-	switch (to_locked.vm->ffa_version) {
-	case FFA_VERSION_1_2:
-		memory_access_desc_size = sizeof(struct ffa_memory_access);
-		break;
-	case FFA_VERSION_1_0:
-	case FFA_VERSION_1_1:
-		memory_access_desc_size = sizeof(struct ffa_memory_access_v1_0);
-		break;
-	default:
-		panic("version not supported: %x\n", to_locked.vm->ffa_version);
-	}
-
 	if (share_state->hypervisor_fragment_count != 0U) {
 		dlog_verbose(
 			"Memory with handle %#lx already retrieved by "
 			"the hypervisor.\n",
-			handle);
+			memory_region->handle);
 		return ffa_error(FFA_DENIED);
 	}
 
@@ -3504,39 +3861,18 @@ static struct ffa_value ffa_hypervisor_retrieve_request(
 	CHECK(ffa_setup_acquire_receiver_rx(to_locked, &ret));
 
 	/*
-	 * Copy response to RX buffer of caller and deliver the message.
-	 * This must be done before the share_state is (possibly) freed.
-	 */
-	composite = ffa_memory_region_get_composite(memory_region, 0);
-
-	/*
 	 * Constituents which we received in the first fragment should
 	 * always fit in the first fragment we are sending, because the
 	 * header is the same size in both cases and we have a fixed
-	 * message buffer size. So `ffa_retrieved_memory_region_init`
+	 * message buffer size. So `ffa_hypervisor_retrieve_response_init`
 	 * should never fail.
-	 */
-
-	/*
-	 * Set the security state in the memory retrieve response attributes
-	 * if specified by the target mode.
-	 */
-	attributes = ffa_memory_add_security_bit_from_mode(
-		memory_region->attributes, share_state->sender_orig_mode);
-
-	receiver = ffa_memory_region_get_receiver(memory_region, 0);
-
-	/*
+	 *
 	 * At this point the `retrieve_request` is expected to be in a section
 	 * managed by the hypervisor.
 	 */
-	CHECK(ffa_retrieved_memory_region_init(
-		retrieve_request, to_locked.vm->ffa_version, HF_MAILBOX_SIZE,
-		memory_region->sender, attributes, memory_region->flags, handle,
-		receiver->receiver_permissions.permissions, receiver,
-		memory_region->receiver_count, memory_access_desc_size,
-		composite->page_count, composite->constituent_count,
-		share_state->fragments[0],
+	CHECK(ffa_hypervisor_retrieve_response_init(
+		retrieve_request, HF_MAILBOX_SIZE, memory_region,
+		to_locked.vm->ffa_version, share_state->fragments[0],
 		share_state->fragment_constituent_counts[0], &total_length,
 		&fragment_length));
 
@@ -3833,6 +4169,70 @@ out:
 	return ret;
 }
 
+static struct ffa_value reclaim_shared_state(
+	struct share_states_locked share_states_locked,
+	struct ffa_memory_share_state *share_state, struct vm_locked to_locked,
+	ffa_memory_handle_t handle, ffa_memory_region_flags_t flags,
+	struct mpool *page_pool)
+{
+	struct ffa_value ret;
+	struct ffa_memory_region *memory_region;
+
+	memory_region = share_state->memory_region;
+
+	CHECK(memory_region != NULL);
+
+	if (vm_id_is_current_world(to_locked.vm->id) &&
+	    to_locked.vm->id != memory_region->sender) {
+		dlog_verbose(
+			"VM %#x attempted to reclaim memory handle %#lx "
+			"originally sent by VM %#x.\n",
+			to_locked.vm->id, handle, memory_region->sender);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	for (uint32_t i = 0; i < memory_region->receiver_count; i++) {
+		if (share_state->retrieved_fragment_count[i] != 0) {
+			struct ffa_memory_access *receiver =
+				ffa_memory_region_get_receiver(memory_region,
+							       i);
+
+			assert(receiver != NULL);
+			(void)receiver;
+			dlog_verbose(
+				"Tried to reclaim memory handle %#lx that has "
+				"not been relinquished by all borrowers(%x).\n",
+				handle,
+				receiver->receiver_permissions.receiver);
+			return ffa_error(FFA_DENIED);
+		}
+	}
+
+	ret = ffa_retrieve_check_update(
+		to_locked, share_state->fragments,
+		share_state->fragment_constituent_counts,
+		share_state->fragment_count, share_state->sender_orig_mode,
+		FFA_MEM_RECLAIM_32, flags & FFA_MEM_RECLAIM_CLEAR, page_pool,
+		NULL, share_state->memory_protected);
+
+	if (ret.func == FFA_SUCCESS_32) {
+		share_state_free(share_states_locked, share_state, page_pool);
+		dlog_verbose("Freed share state after successful reclaim.\n");
+
+		/*
+		 * If the caller is from the NWd, reset the state for
+		 * ffa_ns_res_info_get. This will free all current data, if
+		 * any, and cause an ABORT for any ongoing transactions.
+		 * This is because any current data is now considered stale.
+		 */
+		if (!ffa_is_vm_id(to_locked.vm->id)) {
+			ffa_ns_res_info_get_state_reset();
+		}
+	}
+
+	return ret;
+}
+
 struct ffa_value ffa_memory_relinquish(
 	struct vm_locked from_locked,
 	struct ffa_mem_relinquish *relinquish_request, struct mpool *page_pool)
@@ -3844,7 +4244,7 @@ struct ffa_value ffa_memory_relinquish(
 	bool clear;
 	struct ffa_value ret;
 	uint32_t receiver_index;
-	bool receivers_relinquished_memory;
+	bool other_receivers_relinquished_memory;
 	ffa_memory_access_permissions_t receiver_permissions = {0};
 
 	if (relinquish_request->endpoint_count != 1) {
@@ -3913,7 +4313,7 @@ struct ffa_value ffa_memory_relinquish(
 	 * Either clear if requested in relinquish call, or in a retrieve
 	 * request from one of the borrowers.
 	 */
-	receivers_relinquished_memory = true;
+	other_receivers_relinquished_memory = true;
 
 	for (uint32_t i = 0; i < memory_region->receiver_count; i++) {
 		struct ffa_memory_access *receiver =
@@ -3927,12 +4327,12 @@ struct ffa_value ffa_memory_relinquish(
 		}
 
 		if (share_state->retrieved_fragment_count[i] != 0U) {
-			receivers_relinquished_memory = false;
+			other_receivers_relinquished_memory = false;
 			break;
 		}
 	}
 
-	clear = receivers_relinquished_memory &&
+	clear = other_receivers_relinquished_memory &&
 		((relinquish_request->flags & FFA_MEMORY_REGION_FLAG_CLEAR) !=
 		 0U);
 
@@ -3966,6 +4366,27 @@ struct ffa_value ffa_memory_relinquish(
 		 * reclaimed (or retrieved again).
 		 */
 		share_state->retrieved_fragment_count[receiver_index] = 0;
+
+		if (other_receivers_relinquished_memory &&
+		    share_state->deferred_reclaim_pending) {
+			struct ffa_value reclaim_ret;
+			struct vm_locked owner_locked;
+			struct two_vm_locked both;
+			struct vm *owner_vm;
+
+			owner_vm = vm_find(memory_region->sender);
+			both = vm_lock_both_in_order(from_locked, owner_vm);
+
+			owner_locked = both.vm2;
+			reclaim_ret = reclaim_shared_state(
+				share_states, share_state, owner_locked,
+				memory_region->handle, 0U, page_pool);
+
+			assert(reclaim_ret.func == FFA_SUCCESS_32);
+
+			vm_unlock(&owner_locked);
+			share_state->deferred_reclaim_pending = false;
+		}
 	}
 
 out:
@@ -3984,32 +4405,18 @@ struct ffa_value ffa_memory_reclaim(struct vm_locked to_locked,
 				    ffa_memory_region_flags_t flags,
 				    struct mpool *page_pool)
 {
-	struct share_states_locked share_states;
+	struct share_states_locked share_states_locked;
 	struct ffa_memory_share_state *share_state;
-	struct ffa_memory_region *memory_region;
 	struct ffa_value ret;
 
 	dump_share_states();
 
-	share_states = share_states_lock();
+	share_states_locked = share_states_lock();
 
-	share_state = get_share_state(share_states, handle);
+	share_state = get_share_state(share_states_locked, handle);
 	if (share_state == NULL) {
 		dlog_verbose("Invalid handle %#lx for FFA_MEM_RECLAIM.\n",
 			     handle);
-		ret = ffa_error(FFA_INVALID_PARAMETERS);
-		goto out;
-	}
-	memory_region = share_state->memory_region;
-
-	CHECK(memory_region != NULL);
-
-	if (vm_id_is_current_world(to_locked.vm->id) &&
-	    to_locked.vm->id != memory_region->sender) {
-		dlog_verbose(
-			"VM %#x attempted to reclaim memory handle %#lx "
-			"originally sent by VM %#x.\n",
-			to_locked.vm->id, handle, memory_region->sender);
 		ret = ffa_error(FFA_INVALID_PARAMETERS);
 		goto out;
 	}
@@ -4023,37 +4430,333 @@ struct ffa_value ffa_memory_reclaim(struct vm_locked to_locked,
 		goto out;
 	}
 
-	for (uint32_t i = 0; i < memory_region->receiver_count; i++) {
-		if (share_state->retrieved_fragment_count[i] != 0) {
-			struct ffa_memory_access *receiver =
-				ffa_memory_region_get_receiver(memory_region,
-							       i);
+	ret = reclaim_shared_state(share_states_locked, share_state, to_locked,
+				   handle, flags, page_pool);
 
-			assert(receiver != NULL);
-			(void)receiver;
-			dlog_verbose(
-				"Tried to reclaim memory handle %#lx that has "
-				"not been relinquished by all borrowers(%x).\n",
-				handle,
-				receiver->receiver_permissions.receiver);
-			ret = ffa_error(FFA_DENIED);
-			goto out;
+out:
+	share_states_unlock(&share_states_locked);
+	return ret;
+}
+
+/**
+ * Helper to relinquish any regions borrowed by a partition on its behalf.
+ */
+static void ffa_memory_relinquish_from_partition(
+	struct vm_locked vm_locked, struct mpool *ppool,
+	struct ffa_memory_share_state *share_state_itr)
+{
+	struct ffa_memory_region *memory_region;
+	uint32_t receiver_index;
+	ffa_id_t aborted_vm_id = vm_locked.vm->id;
+	struct ffa_value ret;
+
+	assert(share_state_itr->share_func != 0);
+
+	if (!share_state_itr->sending_complete) {
+		return;
+	}
+
+	memory_region = share_state_itr->memory_region;
+
+	assert(memory_region != NULL);
+
+	/*
+	 * Skip if the aborting partition is the sender of a memory
+	 * management transaction which means it cannot be a borrower of the
+	 * memory region.
+	 */
+	if (memory_region->sender == aborted_vm_id) {
+		return;
+	}
+
+	/* Search if aborting endpoint is one of the borrowers. */
+	receiver_index = ffa_memory_region_get_receiver_index(memory_region,
+							      aborted_vm_id);
+
+	if (receiver_index == memory_region->receiver_count) {
+		return;
+	}
+
+	if (share_state_itr->retrieved_fragment_count[receiver_index] > 0) {
+		ret = ffa_relinquish_check_update(
+			vm_locked, share_state_itr->fragments,
+			share_state_itr->fragment_constituent_counts,
+			share_state_itr->fragment_count,
+			share_state_itr->sender_orig_mode, ppool, false);
+
+		if (ret.func != FFA_SUCCESS_32) {
+			dlog_warning(
+				"Hafnium could not relinquish handle %#lx on "
+				"behalf of aborting partition %d.\n",
+				memory_region->handle, aborted_vm_id);
 		}
 	}
 
-	ret = ffa_retrieve_check_update(
-		to_locked, share_state->fragments,
-		share_state->fragment_constituent_counts,
-		share_state->fragment_count, share_state->sender_orig_mode,
-		FFA_MEM_RECLAIM_32, flags & FFA_MEM_RECLAIM_CLEAR, page_pool,
-		NULL, share_state->memory_protected);
+	/*
+	 * Irrespective of whether ffa_relinquish_check_update returns
+	 * error, reset the retrieved fragment count for the given
+	 * receiver.
+	 */
+	share_state_itr->retrieved_fragment_count[receiver_index] = 0;
+}
 
-	if (ret.func == FFA_SUCCESS_32) {
-		share_state_free(share_states, share_state, page_pool);
-		dlog_verbose("Freed share state after successful reclaim.\n");
+/**
+ * Helper to reclaim memory region owned by a partition.
+ */
+static void ffa_memory_reclaim_from_partition(
+	struct vm_locked vm_locked, struct mpool *ppool,
+	struct share_states_locked share_states_locked,
+	struct ffa_memory_share_state *share_state_itr)
+{
+	uint32_t flags = 0U;
+	struct ffa_memory_region *memory_region;
+	struct ffa_value ret;
+
+	memory_region = share_state_itr->memory_region;
+	assert(memory_region != NULL);
+
+	if (memory_region->sender == vm_locked.vm->id) {
+		share_state_itr->deferred_reclaim_pending = false;
+		ret = reclaim_shared_state(share_states_locked, share_state_itr,
+					   vm_locked, memory_region->handle,
+					   flags, ppool);
+
+		if (ret.func != FFA_SUCCESS_32) {
+			dlog_verbose("Hafnium unable to reclaim\n");
+			share_state_itr->deferred_reclaim_pending = true;
+		}
+	}
+}
+
+/**
+ * Reclaim and relinquish all FF-A memory regions associated with a VM.
+ *
+ * When a partition (VM) aborts, the Secure Partition Manager must
+ * clean up any active memory management transactions involving the VM,
+ * whether the VM was a sender or a receiver. This helper iterates over
+ * all memory share states and:
+ *   - Relinquishes any regions borrowed by the VM on its behalf.
+ *   - Reclaims any regions owned by the VM.
+ */
+void ffa_memory_reclaim_relinquish_vm_regions(struct vm_locked vm_locked,
+					      struct mpool *ppool)
+{
+	struct share_states_locked share_states_locked;
+	struct ffa_memory_share_state *share_state_itr;
+
+	share_states_locked = share_states_lock();
+
+	for (uint32_t i = 0; i < MAX_MEM_SHARES; i++) {
+		share_state_itr = &share_states_locked.share_states[i];
+
+		if (share_state_itr->share_func == 0) {
+			continue;
+		}
+
+		ffa_memory_relinquish_from_partition(vm_locked, ppool,
+						     share_state_itr);
+		ffa_memory_reclaim_from_partition(
+			vm_locked, ppool, share_states_locked, share_state_itr);
 	}
 
-out:
-	share_states_unlock(&share_states);
-	return ret;
+	share_states_unlock(&share_states_locked);
+}
+
+/**
+ * Updates the AMD based on the receiver and constituent.
+ */
+static bool ffa_memory_init_amd_from_constituent(
+	struct ffa_address_map_desc *amd, struct ffa_memory_access *receiver,
+	struct ffa_composite_memory_region *composite,
+	const uint16_t *con_index)
+{
+	ffa_amd_permissions_t permissions;
+	uint32_t default_mode = 0;
+	uint32_t mode = ffa_memory_permissions_to_mode(
+		receiver->receiver_permissions.permissions, default_mode);
+	struct ffa_memory_region_constituent *constituent =
+		&composite->constituents[*con_index];
+	ffa_id_t vm_id = receiver->receiver_permissions.receiver;
+	struct vm *vm = vm_find(vm_id);
+	bool privileged = false;
+
+	/*
+	 * If the VM comes back NULL, it could mean that the sender
+	 * initiated a lend/share with multiple endpoints including
+	 * another NWd VM. If this is the case, skip setting up the
+	 * AMD.
+	 */
+	if (vm == NULL) {
+		return false;
+	}
+
+	/* If the vm is an el1 partition. */
+	privileged = !vm->el0_partition;
+
+	/* Set permissions. */
+	permissions = ffa_memory_amd_permissions_from_mm_mode(mode, privileged);
+
+	/* Setup the address map descriptor. */
+	ffa_ns_res_info_get_amd_init(
+		amd, constituent->address, constituent->page_count, permissions,
+		vm_id, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+
+	return true;
+}
+
+/**
+ * Traversal function for the share states structure. is called
+ * by ffa_memory_get_share_states_info to update the provided
+ * address map descriptor with relevant non-secure shared memory,
+ * if applicable. Traversal continues until a valid memory region
+ * is found or the end of the share states structure is reached.
+ * If a valid region is found, the amd is updated as well as the
+ * provided pointers to allow for continuous traversal.
+ */
+static bool ffa_memory_traverse_share_states(struct ffa_address_map_desc *amd,
+					     ffa_id_t target_id,
+					     uint32_t current_index,
+					     uint16_t *rec_index,
+					     uint16_t *con_index)
+{
+	bool success = false;
+	struct ffa_memory_region *mem_region =
+		share_states[current_index].memory_region;
+
+	/* Loop through all receivers. */
+	for (uint32_t i = *rec_index; i < mem_region->receiver_count; i++) {
+		struct ffa_memory_access *receiver =
+			ffa_memory_region_get_receiver(mem_region, i);
+		struct ffa_composite_memory_region *composite =
+			ffa_memory_region_get_composite(mem_region, i);
+
+		/* If there is a target_id, continue until found. */
+		if (target_id != 0 &&
+		    target_id != receiver->receiver_permissions.receiver) {
+			continue;
+		}
+
+		*rec_index = i;
+
+		/* Loop through all constituents of the receiver. */
+		while (*con_index < composite->constituent_count) {
+			/*
+			 * If the AMD was successfully updated, move onto the
+			 * next AMD, otherwise, continue looping.
+			 */
+			if (ffa_memory_init_amd_from_constituent(
+				    amd, receiver, composite, con_index)) {
+				success = true;
+				break;
+			}
+
+			*con_index += 1;
+		}
+
+		if (success) {
+			*con_index += 1;
+			break;
+		}
+
+		*con_index = 0;
+	}
+
+	if (!success) {
+		*rec_index = 0;
+	}
+
+	return success;
+}
+
+/**
+ * Updates the provided address map descriptor with shared
+ * non-secure memory, if applicable. If target_id is non-zero,
+ * will return information only for the provided endpoint.
+ * Depending on the number of relevant shared data this call will
+ * update the provided pointers to allow for continuous traversal
+ * of the share states structure until no relevant data is found
+ * or end of the structure is reached.
+ */
+bool ffa_memory_get_share_states_info(struct ffa_address_map_desc *amd,
+				      ffa_id_t target_id,
+				      uint16_t *memory_index,
+				      uint16_t *receiver_index,
+				      uint16_t *constituent_index)
+{
+	bool success = false;
+
+	/* Pointers should be valid. */
+	assert(amd != NULL);
+	assert(memory_index != NULL);
+	assert(receiver_index != NULL);
+	assert(constituent_index != NULL);
+
+	sl_lock(&share_states_lock_instance);
+
+	/* Start traversal at the last known index. */
+	for (uint32_t i = *memory_index; i < MAX_MEM_SHARES; i++) {
+		/* Look for a valid index. */
+		if ((share_states[i].share_func != 0) &&
+		    ffa_is_vm_id(share_states[i].memory_region->sender)) {
+			*memory_index = i;
+
+			success = ffa_memory_traverse_share_states(
+				amd, target_id, i, receiver_index,
+				constituent_index);
+
+			if (success) {
+				break;
+			}
+		}
+	}
+
+	sl_unlock(&share_states_lock_instance);
+
+	return success;
+}
+
+/**
+ * Translate then MM_MODE_* permissions obtained from the mm library, into the
+ * ffa_memory_access_permissions_t used in the FF-A AMD descriptor for
+ * FFA_NS_RES_INFO_GET return.
+ * This translation aligns with the tables 13.64 and 13.65 of the FF-A v1.3 ALP2
+ * specification.
+ * Privileged should be set for stage2 mappings, as they relate to S-EL1
+ * partitions, and unset for stage 1 mappings, as they relate to S-EL0
+ * partitions.
+ */
+ffa_amd_permissions_t ffa_memory_amd_permissions_from_mm_mode(mm_mode_t mode,
+							      bool privileged)
+{
+	ffa_amd_permissions_t result = 0;
+
+	/* Set unprivileged permissions. */
+	if ((mode & MM_MODE_R) != 0U) {
+		result |= UNPRIV_R;
+	}
+
+	if ((mode & MM_MODE_W) != 0U) {
+		result |= UNPRIV_W;
+	}
+
+	if ((mode & MM_MODE_X) != 0U) {
+		result |= UNPRIV_X;
+	}
+
+	/* If this is an S-EL1 partition, set privileged permissions. */
+	if (privileged) {
+		if ((mode & MM_MODE_R) != 0U) {
+			result |= PRIV_R;
+		}
+
+		if ((mode & MM_MODE_W) != 0U) {
+			result |= PRIV_W;
+		}
+
+		if ((mode & MM_MODE_X) != 0U) {
+			result |= PRIV_X;
+		}
+	}
+
+	return result;
 }

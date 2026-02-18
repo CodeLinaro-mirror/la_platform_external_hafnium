@@ -669,7 +669,7 @@ TEST(memory_sharing, lend_relinquish)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -719,7 +719,7 @@ TEST(memory_sharing, lend_fragmented_relinquish)
 		constituents_lend_fragmented_relinquish,
 		ARRAY_SIZE(constituents_lend_fragmented_relinquish), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -765,7 +765,7 @@ TEST(memory_sharing, lend_force_fragmented_relinquish)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, FFA_DATA_ACCESS_RW,
 		FFA_DATA_ACCESS_RW, FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED,
-		FFA_INSTRUCTION_ACCESS_X);
+		FFA_INSTRUCTION_ACCESS_NX);
 
 	run_res = ffa_run(service1_info->vm_id, 0);
 	/* Let the memory be returned. */
@@ -805,7 +805,7 @@ TEST(memory_sharing, donate_relinquish)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service1_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -890,7 +890,7 @@ TEST(memory_sharing, lend_and_get_back)
 		constituents, ARRAY_SIZE(constituents), 0,
 		FFA_MEMORY_REGION_TRANSACTION_TYPE_LEND, FFA_DATA_ACCESS_RW,
 		FFA_DATA_ACCESS_RW, FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED,
-		FFA_INSTRUCTION_ACCESS_X, FFA_MEMORY_NOT_SPECIFIED_MEM,
+		FFA_INSTRUCTION_ACCESS_NX, FFA_MEMORY_NOT_SPECIFIED_MEM,
 		FFA_MEMORY_NORMAL_MEM, FFA_MEMORY_CACHE_WRITE_BACK,
 		FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -929,7 +929,7 @@ TEST(memory_sharing, relend_after_return)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -943,7 +943,7 @@ TEST(memory_sharing, relend_after_return)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -977,27 +977,34 @@ TEST(memory_sharing, lend_elsewhere_after_return)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
 	/* Let the memory be returned. */
 	run_res = ffa_run(service1_info->vm_id, 0);
-	EXPECT_EQ(ffa_mem_reclaim(handle, 0).func, FFA_SUCCESS_32);
 	EXPECT_EQ(run_res.func, FFA_YIELD_32);
+	EXPECT_EQ(ffa_mem_reclaim(handle, 0).func, FFA_SUCCESS_32);
+
+	/*
+	 * The lent memory has been reclaimed back. It should no longer be
+	 * accessible to Service1.
+	 */
+	run_res = ffa_run(service1_info->vm_id, 0);
+	EXPECT_TRUE(exception_received(&run_res, mb.recv));
 
 	/* Share the memory with a different VM after it has been returned. */
-	send_memory_and_retrieve_request(
+	handle = send_memory_and_retrieve_request(
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service2_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
-	run_res = ffa_run(service1_info->vm_id, 0);
+	run_res = ffa_run(service2_info->vm_id, 0);
+	EXPECT_EQ(run_res.func, FFA_YIELD_32);
 	EXPECT_EQ(ffa_mem_reclaim(handle, 0).func, FFA_SUCCESS_32);
-	EXPECT_TRUE(exception_received(&run_res, mb.recv));
 }
 
 /**
@@ -1113,7 +1120,7 @@ TEST(memory_sharing, donate_check_upper_bounds)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service1_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1138,7 +1145,7 @@ TEST(memory_sharing, donate_check_upper_bounds)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service2_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1179,7 +1186,7 @@ TEST(memory_sharing, donate_check_lower_bounds)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service1_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1204,7 +1211,7 @@ TEST(memory_sharing, donate_check_lower_bounds)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service2_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1240,7 +1247,7 @@ TEST(memory_sharing, donate_and_donate_elsewhere)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service1_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1375,9 +1382,15 @@ TEST_PRECONDITION(memory_sharing, lend_normal_memory_as_device_and_lose_access,
 	run_res = ffa_run(service1_info->vm_id, 0);
 	EXPECT_TRUE(exception_received(&run_res, mb.recv));
 
-	/* Ensure that memory in service2 remains the same. */
-	run_res = ffa_run(service2_info->vm_id, 0);
-	EXPECT_EQ(run_res.func, FFA_YIELD_32);
+	/*
+	 * It cannot be guaranteed that Service2 will have access to the memory
+	 * region that was being attempted to being lent by Service1. Consider
+	 * the scenario where Service1 is a S-EL0 partition. As soon as
+	 * Service1 SP tries to access memory it already lent, it would cause
+	 * an exception and eventually Service1 SP would be aborted.
+	 * Consequently, SPMC will reclaim the memory region which means the
+	 * memory retrieve request by Service2 will be unsuccessful.
+	 */
 }
 
 /**
@@ -1698,7 +1711,7 @@ TEST(memory_sharing, donate_twice)
 		FFA_MEM_DONATE_32, mb.send, hf_vm_get_id(),
 		service1_info->vm_id, constituents, ARRAY_SIZE(constituents), 0,
 		0, FFA_DATA_ACCESS_NOT_SPECIFIED, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -1988,7 +2001,7 @@ TEST(memory_sharing, lend_invalid_source)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2005,8 +2018,10 @@ TEST(memory_sharing, lend_invalid_source)
 /**
  * Memory can be lent with executable permissions.
  * Check RO and RW permissions.
+ * Restricting this test when Service1 is VM, because
+ * SP can't use X permissions on the NS memory.
  */
-TEST(memory_sharing, lend_relinquish_X_RW)
+TEST_PRECONDITION(memory_sharing, lend_relinquish_X_RW, service1_is_vm)
 {
 	struct ffa_value run_res;
 	ffa_memory_handle_t handle;
@@ -2385,7 +2400,7 @@ TEST(memory_sharing, lend_donate)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RO, FFA_DATA_ACCESS_RO,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2530,7 +2545,7 @@ TEST(memory_sharing, lend_twice)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2757,7 +2772,7 @@ TEST(memory_sharing, ffa_lend_check_upper_bounds)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2782,7 +2797,7 @@ TEST(memory_sharing, ffa_lend_check_upper_bounds)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service2_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2823,7 +2838,7 @@ TEST(memory_sharing, ffa_lend_check_lower_bounds)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -2848,7 +2863,7 @@ TEST(memory_sharing, ffa_lend_check_lower_bounds)
 		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service2_info->vm_id,
 		constituents, ARRAY_SIZE(constituents), 0, 0,
 		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
-		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_X,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
 		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
 		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
 
@@ -3014,7 +3029,7 @@ TEST(memory_sharing_v1_0, ffa_validate_memory_access_reserved_mbz)
 
 	ffa_memory_access_init_v1_0(&receiver_v1_0, service1_info->vm_id,
 				    FFA_DATA_ACCESS_RW,
-				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0);
+				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, 0);
 	receiver_v1_0.reserved_0 = 0xFFFFFFFF;
 
 	/* Initialize memory sharing test according to v1.0. */
@@ -4165,14 +4180,14 @@ TEST(memory_sharing_v1_1, share_ffa_v1_1_to_current_version)
 
 	ffa_memory_access_init_v1_0(&receivers_v1_1[0], service1_info->vm_id,
 				    FFA_DATA_ACCESS_RW,
-				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0);
+				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, 0);
 	ffa_memory_access_init(&receivers_v_cur[0], service1_info->vm_id,
 			       FFA_DATA_ACCESS_RW,
 			       FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, NULL);
 
 	ffa_memory_access_init_v1_0(&receivers_v1_1[1], service2_info->vm_id,
 				    FFA_DATA_ACCESS_RW,
-				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0);
+				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, 0);
 	ffa_memory_access_init(&receivers_v_cur[1], service2_info->vm_id,
 			       FFA_DATA_ACCESS_RW,
 			       FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, NULL);
@@ -4251,13 +4266,13 @@ TEST(memory_sharing, share_ffa_current_version_to_v1_1)
 
 	ffa_memory_access_init_v1_0(&receivers_v1_1[0], service1_info->vm_id,
 				    FFA_DATA_ACCESS_RW,
-				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0);
+				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, 0);
 	ffa_memory_access_init(&receivers_v_cur[0], service1_info->vm_id,
 			       FFA_DATA_ACCESS_RW,
 			       FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, NULL);
 	ffa_memory_access_init_v1_0(&receivers_v1_1[1], service2_info->vm_id,
 				    FFA_DATA_ACCESS_RW,
-				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0);
+				    FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, 0);
 	ffa_memory_access_init(&receivers_v_cur[1], service2_info->vm_id,
 			       FFA_DATA_ACCESS_RW,
 			       FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, NULL);
@@ -4764,4 +4779,1374 @@ TEST_PRECONDITION(memory_sharing, cannot_zero_ro_memory_on_retrieve,
 	/* Run service 2 to check request fails as expected. */
 	run_res = ffa_run(service2_info->vm_id, 0);
 	EXPECT_EQ(run_res.func, FFA_YIELD_32);
+}
+
+/**
+ * Helper function to print the AMDs returned from FFA_NS_RES_INFO_GET.
+ */
+static void print_amd(struct ffa_address_map_desc *amd_array,
+		      uint32_t amd_index)
+{
+	dlog_info("  Entry: %u\n", amd_index);
+	dlog_info("    Base Addr: 0x%lx\n", amd_array[amd_index].base_address);
+	dlog_info("    Page count: 0x%x\n", amd_array[amd_index].page_count);
+	dlog_info("    Permissions: 0x%hhx\n",
+		  amd_array[amd_index].permissions);
+	dlog_info("    Endpoint ID: 0x%hx\n", amd_array[amd_index].endpoint_id);
+	dlog_info("    Flags: 0x%hhx\n", amd_array[amd_index].flags);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain information
+ * memory that is allocated to all secure partitions.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_all_sp_info,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+
+	/* Invoke the FFA_NS_RES_INFO_GET command. */
+	struct ffa_value ret =
+		ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_START_FLAGS);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect three AMDs based on service1's manifest and the
+	 * RX/TX buffer for this test VM.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 3));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 3);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is allocated to service1 in its manifest.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_service1_info,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	struct ffa_value ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect three AMDs based on service1's manifest and the
+	 * RX/TX buffer for this test VM.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 3));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 3);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_lent_info,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+
+	SERVICE_SELECT(service1_info->vm_id, "ffa_memory_lend_relinquish",
+		       mb.send);
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend a page to service1. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		constituents_lend_fragmented_relinquish, 1, 0, 0,
+		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to acquire the lent page. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect four AMDs, 1 from service1's manifest, 1 from the
+	 * shared page, and 2 from the RX/TX buffer AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 4));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 4);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[3].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[3].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[3].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[3].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[3].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 3);
+
+	/* Reclaim the lent page. */
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1 but is reclaimed before
+ * the call to FFA_NS_RES_INFO_GET.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_lent_reclaim,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+
+	SERVICE_SELECT(service1_info->vm_id, "ffa_memory_lend_relinquish",
+		       mb.send);
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend a page to service1. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		constituents_lend_fragmented_relinquish, 1, 0, 0,
+		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to acquire the lent page. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	/* Reclaim the lent page. */
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect three AMDs based on service1's manifest and the
+	 * RX/TX buffer for this test VM.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 3));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 3);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1 with multiple calls
+ * needed to retrieve all information.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_multiple_calls,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	uint32_t remaining_amds;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+	uint32_t constituent_index;
+	uint8_t offset_index = 3;
+
+	SERVICE_SELECT(service1_info->vm_id, "ffa_memory_lend_relinquish",
+		       mb.send);
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend all constituent pages to service1. */
+	for (uint32_t i = 0;
+	     i < ARRAY_SIZE(constituents_lend_fragmented_relinquish); ++i) {
+		constituents_lend_fragmented_relinquish[i].address =
+			(uint64_t)pages + i * PAGE_SIZE;
+		constituents_lend_fragmented_relinquish[i].page_count = 1;
+		constituents_lend_fragmented_relinquish[i].reserved = 0;
+	}
+
+	handle = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		constituents_lend_fragmented_relinquish,
+		ARRAY_SIZE(constituents_lend_fragmented_relinquish), 0, 0,
+		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to acquire the lent pages. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	ret = ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_START_FLAGS);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect 259 AMDs, 1 from service1's manifest, 256 from the
+	 * lent pages, and 2 from the RX/TX buffer AMDs.
+	 * In the first transaction, we expect 255 AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 0xFF));
+	EXPECT_EQ(remaining_size, 0x40);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 0x103);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/*
+	 * Validate and print the remaining AMDs, take into account
+	 * the header.
+	 */
+	remaining_amds =
+		(current_size / sizeof(struct ffa_address_map_desc)) - 1;
+	for (uint32_t i = offset_index; i < remaining_amds; i++) {
+		constituent_index = i - offset_index;
+		EXPECT_EQ(amd_array[i].base_address,
+			  constituents_lend_fragmented_relinquish
+				  [constituent_index]
+					  .address);
+		EXPECT_EQ(amd_array[i].page_count,
+			  constituents_lend_fragmented_relinquish
+				  [constituent_index]
+					  .page_count);
+		EXPECT_EQ(amd_array[i].permissions,
+			  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+		EXPECT_EQ(amd_array[i].endpoint_id, service1_info->vm_id);
+		EXPECT_EQ(amd_array[i].flags,
+			  FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+		print_amd(amd_array, i);
+	}
+
+	/* Invoke the command to obtain the remaining data. */
+	ret = ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_CONT_FLAGS);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/* We expect the remaining 4 AMDs. */
+	EXPECT_EQ(current_size, (sizeof(struct ffa_address_map_desc) * 4));
+	EXPECT_EQ(remaining_size, 0);
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+
+	/* Point the AMD array to the base of the RX buffer. */
+	amd_array = (struct ffa_address_map_desc *)((uint8_t *)mb.recv);
+
+	/* Validate and print the remaining AMDs. */
+	remaining_amds = (current_size / sizeof(struct ffa_address_map_desc));
+	constituent_index++;
+	for (uint32_t i = 0; i < remaining_amds; i++) {
+		EXPECT_EQ(amd_array[i].base_address,
+			  constituents_lend_fragmented_relinquish
+				  [constituent_index + i]
+					  .address);
+		EXPECT_EQ(amd_array[i].page_count,
+			  constituents_lend_fragmented_relinquish
+				  [constituent_index + i]
+					  .page_count);
+		EXPECT_EQ(amd_array[i].permissions,
+			  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+		EXPECT_EQ(amd_array[i].endpoint_id, service1_info->vm_id);
+		EXPECT_EQ(amd_array[i].flags,
+			  FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+		print_amd(amd_array, i);
+	}
+
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain information
+ * memory that is allocated to all secure partitions.
+ * This tests S-EL0 partitions specifically.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_all_sp_info_sel0,
+		  service1_has_ns_mem_and_sel0)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+
+	/* Invoke the FFA_NS_RES_INFO_GET command. */
+	struct ffa_value ret =
+		ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_START_FLAGS);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect three AMDs based on service1's manifest and the
+	 * RX/TX buffer for this test VM.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 3));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 3);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions, (UNPRIV_R | UNPRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1. This tests S-EL0
+ * specifically.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_lent_info_sel0,
+		  service1_has_ns_mem_and_sel0)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+
+	SERVICE_SELECT(service1_info->vm_id, "ffa_memory_lend_relinquish",
+		       mb.send);
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend a page to service1. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		constituents_lend_fragmented_relinquish, 1, 0, 0,
+		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to acquire the lent page. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect four AMDs, 1 from service1's manifest, 1 from the
+	 * lent page, and 2 from the RX/TX buffer AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 4));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 4);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions, (UNPRIV_R | UNPRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[3].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[3].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[3].permissions, (UNPRIV_R | UNPRIV_W));
+	EXPECT_EQ(amd_array[3].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[3].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 3);
+
+	/* Reclaim the lent page. */
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1 with different
+ * permissions.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_lent_info_multi_perm,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	ffa_memory_handle_t handle1;
+	ffa_memory_handle_t handle2;
+	struct ffa_value ret;
+
+	SERVICE_SELECT(service1_info->vm_id,
+		       "ffa_memory_receive_relinquish_two_pages", mb.send);
+	/* Run service1 so it can get ready to receive the message. */
+	EXPECT_EQ(ffa_run(service1_info->vm_id, 0).func, FFA_MSG_WAIT_32);
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend a RO page to service1. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle1 = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		&constituents_lend_fragmented_relinquish[0], 1, 0, 0,
+		FFA_DATA_ACCESS_RO, FFA_DATA_ACCESS_RO,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to retrieve the lent page. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	/* Lend a RW page to service1. */
+	constituents_lend_fragmented_relinquish[1].address =
+		(uint64_t)pages + PAGE_SIZE;
+	constituents_lend_fragmented_relinquish[1].page_count = 1;
+	constituents_lend_fragmented_relinquish[1].reserved = 0;
+
+	handle2 = send_memory_and_retrieve_request(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(), service1_info->vm_id,
+		&constituents_lend_fragmented_relinquish[1], 1, 0, 0,
+		FFA_DATA_ACCESS_RW, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, FFA_INSTRUCTION_ACCESS_NX,
+		FFA_MEMORY_NOT_SPECIFIED_MEM, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_CACHE_WRITE_BACK, FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SP to retrieve the lent page. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect five AMDs, 1 from service1's manifest, 2 from the
+	 * lent pages, and 2 from the RX/TX buffer AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 5));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 5);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[3].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[3].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[3].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[3].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[3].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 3);
+	EXPECT_EQ(amd_array[4].base_address,
+		  constituents_lend_fragmented_relinquish[1].address);
+	EXPECT_EQ(amd_array[4].page_count,
+		  constituents_lend_fragmented_relinquish[1].page_count);
+	EXPECT_EQ(amd_array[4].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[4].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[4].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 4);
+
+	/* Run the SP to relinquish access to page1. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+	ret = ffa_mem_reclaim(handle1, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+
+	/* Run the SP to relinquish access to page2. */
+	ret = ffa_run(service1_info->vm_id, 0);
+	EXPECT_EQ(ret.func, FFA_YIELD_32);
+	ret = ffa_mem_reclaim(handle2, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1 and service2 with
+ * different permissions.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_all_lent_info_multi_rec,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_partition_info *service2_info = service2(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	uint32_t i;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+	struct ffa_memory_access receivers[2];
+	struct ffa_memory_access_impdef service1_impdef_val =
+		ffa_memory_access_impdef_init(service1_info->vm_id,
+					      service1_info->vm_id + 1);
+	struct ffa_memory_access_impdef service2_impdef_val =
+		ffa_memory_access_impdef_init(service2_info->vm_id,
+					      service2_info->vm_id + 1);
+
+	/* Init the permissions. */
+	ffa_memory_access_init(
+		&receivers[0], service1_info->vm_id, FFA_DATA_ACCESS_RO,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, &service1_impdef_val);
+	ffa_memory_access_init(
+		&receivers[1], service2_info->vm_id, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, &service2_impdef_val);
+
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		SERVICE_SELECT(vm_id, "ffa_memory_receive_relinquish", mb.send);
+
+		/* Run partition to enter the service handler. */
+		ret = ffa_run(vm_id, 0);
+		EXPECT_EQ(ret.func, FFA_MSG_WAIT_32);
+	}
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend the page to both services. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle = send_memory_and_retrieve_request_multi_receiver(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(),
+		constituents_lend_fragmented_relinquish, 1, receivers,
+		ARRAY_SIZE(receivers), receivers, ARRAY_SIZE(receivers), 0,
+		FFA_MEMORY_REGION_TRANSACTION_TYPE_LEND, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_NORMAL_MEM, FFA_MEMORY_CACHE_WRITE_BACK,
+		FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SPs to retrieve the lent page. */
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		ret = ffa_run(vm_id, 0);
+		/* Let the memory be returned. */
+		EXPECT_EQ(ret.func, FFA_YIELD_32);
+	}
+
+	/* Invoke the FFA_NS_RES_INFO_GET for all SPs. */
+	ret = ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_START_FLAGS);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect five AMDs, 1 from service1's manifest, 2 from the
+	 * lent pages with service1 and service2, 2 from the RX/TX buffer
+	 * AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 5));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 5);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[3].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[3].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[3].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[3].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[3].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 3);
+	EXPECT_EQ(amd_array[4].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[4].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[4].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[4].endpoint_id, service2_info->vm_id);
+	EXPECT_EQ(amd_array[4].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 4);
+
+	/* Run the SPs to relinquish the lent page. */
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		ret = ffa_run(vm_id, 0);
+		EXPECT_EQ(ret.func, FFA_YIELD_32);
+	}
+
+	/* Reclaim the lent pages. */
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Use the FFA_NS_RES_INFO_GET to obtain the information
+ * memory that is lent to service1 and service2 with
+ * different permissions making sure to call with each
+ * service as the target ID.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, get_target_lent_info_multi_rec,
+		  service1_has_ns_mem_and_sel1)
+{
+	uint32_t current_size;
+	uint32_t remaining_size;
+	struct mailbox_buffers mb = set_up_mailbox();
+	struct ffa_partition_info *service1_info = service1(mb.recv);
+	struct ffa_partition_info *service2_info = service2(mb.recv);
+	struct ffa_resource_info_desc_header *header = mb.recv;
+	struct ffa_address_map_desc *amd_array =
+		(struct ffa_address_map_desc
+			 *)((uint8_t *)mb.recv +
+			    sizeof(struct ffa_resource_info_desc_header));
+	uint8_t *ptr = pages;
+	uint32_t i;
+	ffa_memory_handle_t handle;
+	struct ffa_value ret;
+	struct ffa_memory_access receivers[2];
+	struct ffa_memory_access_impdef service1_impdef_val =
+		ffa_memory_access_impdef_init(service1_info->vm_id,
+					      service1_info->vm_id + 1);
+	struct ffa_memory_access_impdef service2_impdef_val =
+		ffa_memory_access_impdef_init(service2_info->vm_id,
+					      service2_info->vm_id + 1);
+
+	/* Init the permissions. */
+	ffa_memory_access_init(
+		&receivers[0], service1_info->vm_id, FFA_DATA_ACCESS_RO,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, &service1_impdef_val);
+	ffa_memory_access_init(
+		&receivers[1], service2_info->vm_id, FFA_DATA_ACCESS_RW,
+		FFA_INSTRUCTION_ACCESS_NOT_SPECIFIED, 0, &service2_impdef_val);
+
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		SERVICE_SELECT(vm_id, "ffa_memory_receive_relinquish", mb.send);
+
+		/* Run partition to enter the service handler. */
+		ret = ffa_run(vm_id, 0);
+		EXPECT_EQ(ret.func, FFA_MSG_WAIT_32);
+	}
+
+	/* Initialise the memory before giving it. */
+	memset_s(ptr, sizeof(pages), 'b',
+		 PAGE_SIZE * FRAGMENTED_SHARE_PAGE_COUNT);
+
+	/* Lend the page to both services. */
+	constituents_lend_fragmented_relinquish[0].address = (uint64_t)pages;
+	constituents_lend_fragmented_relinquish[0].page_count = 1;
+	constituents_lend_fragmented_relinquish[0].reserved = 0;
+
+	handle = send_memory_and_retrieve_request_multi_receiver(
+		FFA_MEM_LEND_32, mb.send, hf_vm_get_id(),
+		constituents_lend_fragmented_relinquish, 1, receivers,
+		ARRAY_SIZE(receivers), receivers, ARRAY_SIZE(receivers), 0,
+		FFA_MEMORY_REGION_TRANSACTION_TYPE_LEND, FFA_MEMORY_NORMAL_MEM,
+		FFA_MEMORY_NORMAL_MEM, FFA_MEMORY_CACHE_WRITE_BACK,
+		FFA_MEMORY_CACHE_WRITE_BACK);
+
+	/* Run the SPs to retrieve the lent page. */
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		ret = ffa_run(vm_id, 0);
+		/* Let the memory be returned. */
+		EXPECT_EQ(ret.func, FFA_YIELD_32);
+	}
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service1_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect four AMDs, 1 from service1's manifest, 1 from
+	 * the lent pages with service1, and 2 from the RX/TX
+	 * buffer AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 4));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 4);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the manifest AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, 0x9001F000);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[2].page_count, 1);
+	EXPECT_EQ(amd_array[2].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[2].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[3].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[3].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[3].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[3].endpoint_id, service1_info->vm_id);
+	EXPECT_EQ(amd_array[3].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 3);
+
+	/* Invoke the FFA_NS_RES_INFO_GET command with a target ID. */
+	ret = ffa_ns_res_info_get_with_id(
+		service2_info->vm_id,
+		FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+			FFA_NS_RES_INFO_GET_VALID_EP_FLAG);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_64);
+
+	/* Acquire the resource information descriptor length info. */
+	current_size = (uint32_t)(ret.arg2 >> 32);
+	remaining_size = (uint32_t)ret.arg2;
+
+	/*
+	 * We expect three AMDs, 1 from the shared pages with
+	 * service2 and 2 from the RX/TX buffer AMDs.
+	 */
+	EXPECT_EQ(current_size,
+		  sizeof(struct ffa_resource_info_desc_header) +
+			  (sizeof(struct ffa_address_map_desc) * 3));
+	EXPECT_EQ(remaining_size, 0);
+
+	/* Validate the header contents. */
+	EXPECT_EQ(header->amd_size, sizeof(struct ffa_address_map_desc));
+	EXPECT_EQ(header->amd_count, 3);
+	EXPECT_EQ(header->amd_offset,
+		  sizeof(struct ffa_resource_info_desc_header));
+
+	dlog_info("Remaining Size: 0x%x\n", remaining_size);
+	dlog_info("Current Size: 0x%x\n", current_size);
+	dlog_info("\n");
+	dlog_info("Information:\n");
+	dlog_info("  Size: 0x%x\n", header->amd_size);
+	dlog_info("  Count: 0x%x\n", header->amd_count);
+	dlog_info("  Offset: 0x%x\n", header->amd_offset);
+
+	/* Validate the RX buffer AMD contents. */
+	EXPECT_EQ(amd_array[0].base_address, (uintptr_t)mb.recv);
+	EXPECT_EQ(amd_array[0].page_count, 1);
+	EXPECT_EQ(amd_array[0].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[0].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[0].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 0);
+
+	/* Validate the TX buffer AMD contents. */
+	EXPECT_EQ(amd_array[1].base_address, (uintptr_t)mb.send);
+	EXPECT_EQ(amd_array[1].page_count, 1);
+	EXPECT_EQ(amd_array[1].permissions, (UNPRIV_R | PRIV_R));
+	EXPECT_EQ(amd_array[1].endpoint_id, HF_SPMC_VM_ID);
+	EXPECT_EQ(amd_array[1].flags, FFA_NS_RES_INFO_GET_INDIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 1);
+
+	/* Validate the shared AMD contents. */
+	EXPECT_EQ(amd_array[2].base_address,
+		  constituents_lend_fragmented_relinquish[0].address);
+	EXPECT_EQ(amd_array[2].page_count,
+		  constituents_lend_fragmented_relinquish[0].page_count);
+	EXPECT_EQ(amd_array[2].permissions,
+		  (UNPRIV_R | UNPRIV_W | PRIV_R | PRIV_W));
+	EXPECT_EQ(amd_array[2].endpoint_id, service2_info->vm_id);
+	EXPECT_EQ(amd_array[2].flags, FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+	print_amd(amd_array, 2);
+
+	/* Run the SPs to relinquish the lent page. */
+	for (i = 0; i < ARRAY_SIZE(receivers); i++) {
+		ffa_id_t vm_id = receivers[i].receiver_permissions.receiver;
+		ret = ffa_run(vm_id, 0);
+		EXPECT_EQ(ret.func, FFA_YIELD_32);
+	}
+
+	/* Reclaim the lent pages. */
+	ret = ffa_mem_reclaim(handle, 0);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
+}
+
+/**
+ * Validates invalid parameter for the endpoint_id.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, invalid_endpoint_id,
+		  all_services_are_secure)
+{
+	struct ffa_value ret;
+	struct mailbox_buffers mb = set_up_mailbox();
+	(void)mb;
+
+	/* 0xFFFF is not a valid endpoint ID. */
+	ret = ffa_ns_res_info_get_with_id(0xFFFF,
+					  (FFA_NS_RES_INFO_GET_REQ_START_FLAGS |
+					   FFA_NS_RES_INFO_GET_VALID_EP_FLAG));
+	EXPECT_EQ(ret.func, FFA_ERROR_32);
+	EXPECT_EQ(ret.arg2, FFA_INVALID_PARAMETERS);
+}
+
+/**
+ * Validates invalid parameter for the resource_type.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, invalid_resource_type,
+		  all_services_are_secure)
+{
+	struct ffa_value ret;
+
+	/* 0x0C is not a valid resource type. */
+	ret = ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_START_FLAGS | 0x0C);
+	EXPECT_EQ(ret.func, FFA_ERROR_32);
+	EXPECT_EQ(ret.arg2, FFA_INVALID_PARAMETERS);
+}
+
+/**
+ * Validates that REQUEST_START must be called before
+ * REQUEST_CONT as there is no data generated.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, no_data_generated,
+		  all_services_are_secure)
+{
+	struct ffa_value ret;
+	struct mailbox_buffers mb = set_up_mailbox();
+	(void)mb;
+
+	/* Start was not called before continue. */
+	ret = ffa_ns_res_info_get(FFA_NS_RES_INFO_GET_REQ_CONT_FLAGS);
+	EXPECT_EQ(ret.func, FFA_ERROR_32);
+	EXPECT_EQ(ret.arg2, FFA_ABORTED);
+}
+
+/**
+ * Validates that FFA_FEATURES supports FFA_ NS_RES_INFO_GET
+ * when invoked from the NWd.
+ */
+TEST_PRECONDITION(ffa_ns_res_info_get, call_ffa_features,
+		  all_services_are_secure)
+{
+	struct ffa_value ret;
+
+	ret = ffa_features(FFA_NS_RES_INFO_GET);
+	EXPECT_EQ(ret.func, FFA_SUCCESS_32);
 }

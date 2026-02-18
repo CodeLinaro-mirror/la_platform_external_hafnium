@@ -8,8 +8,6 @@
 
 #include "hf/load.h"
 
-#include <stdbool.h>
-
 #include "hf/arch/init.h"
 #include "hf/arch/other_world.h"
 #include "hf/arch/vm.h"
@@ -28,11 +26,17 @@
 #include "hf/mm.h"
 #include "hf/plat/console.h"
 #include "hf/plat/iommu.h"
-#include "hf/static_assert.h"
 #include "hf/std.h"
 #include "hf/vm.h"
 
 #include "vmapi/hf/ffa.h"
+
+static const struct manifest *partition_manager_manifest;
+
+const struct manifest *get_hypervisor_manifest(void)
+{
+	return partition_manager_manifest;
+}
 
 /**
  * Copies data to an unmapped location by mapping it for write, copying the
@@ -246,6 +250,12 @@ static bool load_common(struct mm_stage1_locked stage1_locked,
 		vm_locked.vm->boot_info.gp_register_num =
 			manifest_vm->partition.gp_register_num;
 
+		vm_locked.vm->lifecycle_support =
+			manifest_vm->partition.lifecycle_support;
+
+		vm_locked.vm->abort_action =
+			manifest_vm->partition.abort_action;
+
 		if (manifest_vm->partition.boot_info) {
 			/*
 			 * If the partition expects the boot information blob
@@ -414,9 +424,10 @@ static bool load_primary(struct mm_stage1_locked stage1_locked,
 	vm_update_boot(vm);
 
 	vcpu_locked = vcpu_lock(vm_get_vcpu(vm, 0));
-	vcpu_on(vcpu_locked, primary_entry, params->kernel_arg);
+	vcpu_prepare(vcpu_locked, primary_entry, params->kernel_arg);
 	vcpu_unlock(&vcpu_locked);
 	ret = true;
+	CHECK(vm_set_state(vm_locked, VM_STATE_CREATED));
 
 out:
 	vm_unlock(&vm_locked);
@@ -533,7 +544,6 @@ static mm_mode_t device_region_attributes_to_mode(uint32_t attributes)
 
 static bool ffa_map_memory_regions(const struct manifest_vm *manifest_vm,
 				   const struct vm_locked vm_locked,
-				   const struct vm_locked primary_vm_locked,
 				   bool is_el0_partition, struct mpool *ppool)
 {
 #if LOG_LEVEL >= LOG_LEVEL_WARNING
@@ -598,15 +608,6 @@ static bool ffa_map_memory_regions(const struct manifest_vm *manifest_vm,
 			return false;
 		}
 
-		/* Deny the primary VM access to this memory */
-		if (!vm_unmap(primary_vm_locked, region_begin, region_end,
-			      ppool)) {
-			dlog_error(
-				"Unable to unmap secondary VM memory-"
-				"region from primary VM.\n");
-			return false;
-		}
-
 		dlog_verbose("Memory region %#lx - %#lx allocated.\n",
 			     pa_addr(region_begin), pa_addr(region_end));
 
@@ -642,6 +643,51 @@ static bool ffa_map_memory_regions(const struct manifest_vm *manifest_vm,
 				"device-region.\n");
 			return false;
 		}
+		j++;
+	}
+	return true;
+}
+
+/*
+ * Deny the primary VM access to memory and device regions of partitions.
+ * Returns true on success, false on any failures.
+ */
+static bool ffa_memory_deny_pvm_access(const struct manifest_vm *manifest_vm,
+				       const struct vm_locked primary_vm_locked,
+				       struct mpool *ppool)
+{
+	int j = 0;
+	paddr_t region_begin;
+	paddr_t region_end;
+	size_t size;
+
+	while (j < manifest_vm->partition.mem_region_count) {
+		struct memory_region mem_region;
+
+		mem_region = manifest_vm->partition.mem_regions[j];
+		size = mem_region.page_count * PAGE_SIZE;
+		region_begin = pa_init(mem_region.base_address);
+		region_end = pa_add(region_begin, size);
+
+		/* Deny the primary VM access to this memory */
+		if (!vm_unmap(primary_vm_locked, region_begin, region_end,
+			      ppool)) {
+			dlog_error(
+				"Unable to unmap secondary VM memory-"
+				"region from primary VM.\n");
+			return false;
+		}
+		j++;
+	}
+
+	j = 0;
+	while (j < manifest_vm->partition.dev_region_count) {
+		region_begin = pa_init(
+			manifest_vm->partition.dev_regions[j].base_address);
+		size = manifest_vm->partition.dev_regions[j].page_count *
+		       PAGE_SIZE;
+		region_end = pa_add(region_begin, size);
+
 		/* Deny primary VM access to this region */
 		if (!vm_unmap(primary_vm_locked, region_begin, region_end,
 			      ppool)) {
@@ -656,7 +702,141 @@ static bool ffa_map_memory_regions(const struct manifest_vm *manifest_vm,
 }
 
 /*
- * Loads a secondary VM.
+ * Helper to initialize or reinitialize a FF-A compliant partition and map
+ * its regions in relevant translation regime.
+ * Returns true on success, false on any failures.
+ */
+static bool load_ffa_partition(struct mm_stage1_locked stage1_locked,
+			       paddr_t mem_begin, paddr_t mem_end,
+			       const struct manifest_vm *manifest_vm,
+			       struct mpool *ppool, struct vm *current_vm,
+			       ipaddr_t *primary_ep)
+{
+	struct vm *vm = current_vm;
+	struct vm_locked vm_locked;
+	struct vcpu_locked vcpu_locked;
+	struct vcpu *vcpu;
+	ipaddr_t partition_primary_ep;
+	bool ret;
+	mm_mode_t map_mode;
+	bool is_el0_partition = manifest_vm->partition.run_time_el == S_EL0 ||
+				manifest_vm->partition.run_time_el == EL0;
+
+	/*
+	 * An S-EL0 partition must contain only 1 vCPU (UP migratable) per the
+	 * FF-A 1.0 spec.
+	 */
+	CHECK(!is_el0_partition || manifest_vm->secondary.vcpu_count == 1);
+
+	vm_locked = vm_lock(vm);
+
+	/*
+	 * Grant the VM access to the memory. For VM's we mark all memory in
+	 * stage-2 tables as RWX and the VM can control permissions using
+	 * stage-1 translations. For S-EL0 partitions, hafnium maps the entire
+	 * region of memory for the partition as RX. The partition is then
+	 * expected to perform its owns relocations and call the FFA_MEM_PERM_*
+	 * API's to change permissions on its image layout.
+	 */
+	if (is_el0_partition) {
+		map_mode = MM_MODE_R | MM_MODE_X | MM_MODE_USER | MM_MODE_NG;
+	} else {
+		map_mode = MM_MODE_R | MM_MODE_W | MM_MODE_X;
+	}
+
+	if (!vm_identity_map(vm_locked, mem_begin, mem_end, map_mode, ppool,
+			     &partition_primary_ep)) {
+		dlog_error("Unable to initialise memory.\n");
+		ret = false;
+		goto out;
+	}
+
+	if (manifest_vm->is_ffa_partition) {
+		if (!ffa_map_memory_regions(manifest_vm, vm_locked,
+					    is_el0_partition, ppool)) {
+			ret = false;
+			goto out;
+		}
+		partition_primary_ep = ipa_add(
+			partition_primary_ep, manifest_vm->partition.ep_offset);
+
+		/*
+		 * If MP endpoints dont specify the entrypoint for secondary
+		 * execution contexts, FF-A spec advises SPMC to reuse the
+		 * entrypoint computed for primary execution context.
+		 */
+		vm->secondary_ep = partition_primary_ep;
+		dlog_verbose(
+			"Backup for secondary ep of Endpoint:%#x is: %#lx\n",
+			vm->id, partition_primary_ep.ipa);
+	}
+
+	/*
+	 * Map hypervisor into the VM's page table. The hypervisor pages will
+	 * not be accessible from EL0 since it will not be marked for user
+	 * access.
+	 * TODO: Map only the exception vectors and data that exception vectors
+	 * require and not the entire hypervisor. This helps with speculative
+	 * side-channel attacks.
+	 */
+	if (is_el0_partition) {
+		CHECK(vm_identity_map(vm_locked, layout_text_begin(),
+				      layout_text_end(), MM_MODE_X, ppool,
+				      NULL));
+
+		CHECK(vm_identity_map(vm_locked, layout_rodata_begin(),
+				      layout_rodata_end(), MM_MODE_R, ppool,
+				      NULL));
+
+		CHECK(vm_identity_map(vm_locked, layout_data_begin(),
+				      layout_data_end(), MM_MODE_R | MM_MODE_W,
+				      ppool, NULL));
+
+		CHECK(arch_stack_mm_init(mm_lock_ptable_unsafe(&vm->ptable),
+					 ppool));
+
+		plat_console_mm_init(mm_lock_ptable_unsafe(&vm->ptable), ppool);
+	}
+
+	if (!load_common(stage1_locked, vm_locked, manifest_vm, ppool)) {
+		ret = false;
+		goto out;
+	}
+
+	dlog_info("Loaded with %u vCPUs, entry at %#lx.\n",
+		  manifest_vm->secondary.vcpu_count, pa_addr(mem_begin));
+
+	/*
+	 * For all vCPUs,
+	 * in a VM: enable the notification pending virtual interrupt if
+	 *          requested in the manifest.
+	 * in a SP: enable the NPI and managed exit virtual interrupts if
+	 *          requested in the manifest. For a S-EL0 partition, enable
+	 *          the virtual interrupts IDs matching the secure physical
+	 *          interrupt IDs declared in device regions.
+	 */
+	for (size_t n = 0; n < manifest_vm->secondary.vcpu_count; n++) {
+		vcpu = vm_get_vcpu(vm, n);
+		vcpu_locked = vcpu_lock(vcpu);
+		ffa_interrupts_enable_virtual_interrupts(vcpu_locked,
+							 vm_locked);
+		vcpu_unlock(&vcpu_locked);
+	}
+
+	if (primary_ep != NULL) {
+		*primary_ep = partition_primary_ep;
+	}
+
+	ret = true;
+	CHECK(vm_set_state(vm_locked, VM_STATE_CREATED));
+out:
+	vm_unlock(&vm_locked);
+
+	return ret;
+}
+
+/*
+ * Loads a Secure Partition or a secondary VM.
  */
 static bool load_secondary(struct mm_stage1_locked stage1_locked,
 			   struct vm_locked primary_vm_locked,
@@ -666,19 +846,15 @@ static bool load_secondary(struct mm_stage1_locked stage1_locked,
 			   const struct memiter *cpio, struct mpool *ppool)
 {
 	struct vm *vm;
-	struct vm_locked vm_locked;
 	struct vcpu_locked vcpu_locked;
 	struct vcpu *vcpu;
 	ipaddr_t partition_primary_ep;
-	bool ret;
-	paddr_t fdt_addr;
+	paddr_t fdt_addr = pa_init(0);
 	bool has_fdt;
 	size_t kernel_size = 0;
 	const size_t mem_size = pa_difference(mem_begin, mem_end);
-	mm_mode_t map_mode;
 	bool is_el0_partition = manifest_vm->partition.run_time_el == S_EL0 ||
 				manifest_vm->partition.run_time_el == EL0;
-	size_t n;
 
 	/*
 	 * Load the kernel if a filename is specified in the VM manifest.
@@ -724,11 +900,6 @@ static bool load_secondary(struct mm_stage1_locked stage1_locked,
 			return false;
 		}
 	}
-	/*
-	 * An S-EL0 partition must contain only 1 vCPU (UP migratable) per the
-	 * FF-A 1.0 spec.
-	 */
-	CHECK(!is_el0_partition || manifest_vm->secondary.vcpu_count == 1);
 
 	if (!vm_init_next(manifest_vm->secondary.vcpu_count, ppool, &vm,
 			  is_el0_partition,
@@ -737,84 +908,12 @@ static bool load_secondary(struct mm_stage1_locked stage1_locked,
 		return false;
 	}
 
-	vm_locked = vm_lock(vm);
-
-	/*
-	 * Grant the VM access to the memory. For VM's we mark all memory in
-	 * stage-2 tables as RWX and the VM can control permissions using
-	 * stage-1 translations. For S-EL0 partitions, hafnium maps the entire
-	 * region of memory for the partition as RX. The partition is then
-	 * expected to perform its owns relocations and call the FFA_MEM_PERM_*
-	 * API's to change permissions on its image layout.
-	 */
-	if (is_el0_partition) {
-		map_mode = MM_MODE_R | MM_MODE_X | MM_MODE_USER | MM_MODE_NG;
-	} else {
-		map_mode = MM_MODE_R | MM_MODE_W | MM_MODE_X;
+	if (!load_ffa_partition(stage1_locked, mem_begin, mem_end, manifest_vm,
+				ppool, vm, &partition_primary_ep)) {
+		return false;
 	}
-
-	if (!vm_identity_map(vm_locked, mem_begin, mem_end, map_mode, ppool,
-			     &partition_primary_ep)) {
-		dlog_error("Unable to initialise memory.\n");
-		ret = false;
-		goto out;
-	}
-
-	if (manifest_vm->is_ffa_partition) {
-		if (!ffa_map_memory_regions(manifest_vm, vm_locked,
-					    primary_vm_locked, is_el0_partition,
-					    ppool)) {
-			ret = false;
-			goto out;
-		}
-		partition_primary_ep = ipa_add(
-			partition_primary_ep, manifest_vm->partition.ep_offset);
-
-		/*
-		 * If MP endpoints dont specify the entrypoint for secondary
-		 * execution contexts, FF-A spec advises SPMC to reuse the
-		 * entrypoint computed for primary execution context.
-		 */
-		vm->secondary_ep = partition_primary_ep;
-	}
-
-	/*
-	 * Map hypervisor into the VM's page table. The hypervisor pages will
-	 * not be accessible from EL0 since it will not be marked for user
-	 * access.
-	 * TODO: Map only the exception vectors and data that exception vectors
-	 * require and not the entire hypervisor. This helps with speculative
-	 * side-channel attacks.
-	 */
-	if (is_el0_partition) {
-		CHECK(vm_identity_map(vm_locked, layout_text_begin(),
-				      layout_text_end(), MM_MODE_X, ppool,
-				      NULL));
-
-		CHECK(vm_identity_map(vm_locked, layout_rodata_begin(),
-				      layout_rodata_end(), MM_MODE_R, ppool,
-				      NULL));
-
-		CHECK(vm_identity_map(vm_locked, layout_data_begin(),
-				      layout_data_end(), MM_MODE_R | MM_MODE_W,
-				      ppool, NULL));
-
-		CHECK(arch_stack_mm_init(mm_lock_ptable_unsafe(&vm->ptable),
-					 ppool));
-
-		plat_console_mm_init(mm_lock_ptable_unsafe(&vm->ptable), ppool);
-	}
-
-	if (!load_common(stage1_locked, vm_locked, manifest_vm, ppool)) {
-		ret = false;
-		goto out;
-	}
-
-	dlog_info("Loaded with %u vCPUs, entry at %#lx.\n",
-		  manifest_vm->secondary.vcpu_count, pa_addr(mem_begin));
 
 	vcpu = vm_get_vcpu(vm, 0);
-
 	vcpu_locked = vcpu_lock(vcpu);
 
 	if (has_fdt) {
@@ -822,8 +921,8 @@ static bool load_secondary(struct mm_stage1_locked stage1_locked,
 			vcpu_locked, partition_primary_ep, pa_addr(fdt_addr));
 	} else {
 		/*
-		 * Without an FDT, secondary VMs expect the memory size to be
-		 * passed in register x0, which is what
+		 * Without an FDT, secondary VMs expect the memory size
+		 * to be passed in register x0, which is what
 		 * vcpu_secondary_reset_and_start does in this case.
 		 */
 		vcpu_secondary_reset_and_start(vcpu_locked,
@@ -832,29 +931,8 @@ static bool load_secondary(struct mm_stage1_locked stage1_locked,
 
 	vcpu_unlock(&vcpu_locked);
 
-	/*
-	 * For all vCPUs,
-	 * in a VM: enable the notification pending virtual interrupt if
-	 *          requested in the manifest.
-	 * in a SP: enable the NPI and managed exit virtual interrupts if
-	 *          requested in the manifest. For a S-EL0 partition, enable
-	 *          the virtual interrupts IDs matching the secure physical
-	 *          interrupt IDs declared in device regions.
-	 */
-	for (n = 0; n < manifest_vm->secondary.vcpu_count; n++) {
-		vcpu = vm_get_vcpu(vm, n);
-		vcpu_locked = vcpu_lock(vcpu);
-		ffa_interrupts_enable_virtual_interrupts(vcpu_locked,
-							 vm_locked);
-		vcpu_unlock(&vcpu_locked);
-	}
-
-	ret = true;
-
-out:
-	vm_unlock(&vm_locked);
-
-	return ret;
+	return ffa_memory_deny_pvm_access(manifest_vm, primary_vm_locked,
+					  ppool);
 }
 
 /**
@@ -972,6 +1050,8 @@ bool load_vms(struct mm_stage1_locked stage1_locked,
 	struct vm_locked primary_vm_locked;
 	bool success = true;
 
+	partition_manager_manifest = manifest;
+
 	/**
 	 * Only try to load the primary VM if it is supposed to be in this
 	 * world.
@@ -1072,4 +1152,50 @@ bool load_vms(struct mm_stage1_locked stage1_locked,
 	return update_reserved_ranges(update, params->mem_ranges,
 				      mem_ranges_available,
 				      params->mem_ranges_count);
+}
+
+bool load_reinit_partition(struct vm *vm, struct mpool *ppool)
+{
+	const struct manifest_vm *manifest_vm;
+	paddr_t mem_begin;
+	paddr_t mem_end;
+	struct mm_stage1_locked stage1_locked;
+	bool ret = true;
+	const struct manifest *manager_manifest;
+
+	assert(vm->lifecycle_support);
+
+	dlog_verbose("Attempt to reiniatize the partition\n");
+
+	/*
+	 * Partition manifest not parsed again to obtain fields. Across reboot,
+	 * the partition manifest does not change.
+	 */
+	manager_manifest = get_hypervisor_manifest();
+	manifest_vm = &manager_manifest->vm[vm->id - HF_VM_ID_OFFSET];
+	assert(manifest_vm->is_ffa_partition);
+
+	mem_begin = pa_init(manifest_vm->partition.load_addr);
+	mem_end = pa_init(manifest_vm->partition.load_addr +
+			  align_up(manifest_vm->secondary.mem_size, PAGE_SIZE));
+
+	stage1_locked = mm_lock_stage1();
+
+	if (!vm_reinit(vm, ppool)) {
+		dlog_error("Unable to re-initialise vm.\n");
+		return false;
+	}
+
+	if (!load_ffa_partition(stage1_locked, mem_begin, mem_end, manifest_vm,
+				ppool, vm, NULL)) {
+		ret = false;
+		dlog_error("Unable to re-initialize Secure Partition: %#x\n",
+			   vm->id);
+	} else {
+		dlog_info("Secure Partition %#x re-initialized\n", vm->id);
+	}
+
+	mm_unlock_stage1(&stage1_locked);
+
+	return ret;
 }

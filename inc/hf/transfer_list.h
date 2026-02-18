@@ -15,12 +15,9 @@
 
 #pragma once
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "hf/arch/types.h"
-
-#include "hf/static_assert.h"
 
 #define TRANSFER_LIST_SIGNATURE 0x4a0fb10bU
 #define TRANSFER_LIST_VERSION 0x0001U

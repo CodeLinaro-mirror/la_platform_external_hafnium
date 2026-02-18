@@ -13,9 +13,9 @@ USE_FVP=false
 USE_TFA=false
 EL0_TEST_ONLY=false
 SKIP_LONG_RUNNING_TESTS=false
-SKIP_UNIT_TESTS=false
 ASSERT_DISABLED_BUILD=false
 DEFAULT_HFTEST_TIMEOUT="600s"
+HFTEST_LOG_LEVEL="INFO"  # Default log level
 
 while test $# -gt 0
 do
@@ -26,11 +26,11 @@ do
       ;;
     --el0) EL0_TEST_ONLY=true
       ;;
-    --skip-unit-tests) SKIP_UNIT_TESTS=true
-      ;;
     --skip-long-running-tests) SKIP_LONG_RUNNING_TESTS=true
       ;;
     --assert-disabled-build) ASSERT_DISABLED_BUILD=true
+      ;;
+    --debug) HFTEST_LOG_LEVEL="DEBUG"
       ;;
     *) echo "Unexpected argument $1"
       exit 1
@@ -43,15 +43,25 @@ done
 KOKORO_DIR="$(dirname "$0")"
 source $KOKORO_DIR/test_common.sh
 
+if [ $USE_FVP == true ]
+then
+  DRIVER="fvp"
+else
+  DRIVER="qemu"
+fi
+
 # Run the tests with a timeout so they can't loop forever.
-HFTEST=(${TIMEOUT[@]} $DEFAULT_HFTEST_TIMEOUT ./test/hftest/hftest.py)
+HFTEST=(${TIMEOUT[@]} $DEFAULT_HFTEST_TIMEOUT ./test/hftest/drivers/hftest.py $DRIVER)
+
+# Add hftest loglevel argument
+HFTEST+=(--log-level "$HFTEST_LOG_LEVEL")
+
 HYPERVISOR_PATH="$OUT/"
 if [ $USE_FVP == true ]
 then
   HYPERVISOR_PATH+="aem_v8a_fvp_vhe_clang"
   HFTEST+=(--out_initrd "$OUT/aem_v8a_fvp_vhe_vm_clang")
   HFTEST+=(--out_partitions "$OUT/aem_v8a_fvp_vhe_vm_clang")
-  HFTEST+=(--driver=fvp)
 else
   HYPERVISOR_PATH+="qemu_aarch64_vhe_clang"
   HFTEST+=(--out_initrd "$OUT/qemu_aarch64_vhe_vm_clang")
@@ -63,15 +73,6 @@ fi
 if [ $SKIP_LONG_RUNNING_TESTS == true ]
 then
   HFTEST+=(--skip-long-running-tests)
-fi
-
-if [ $SKIP_UNIT_TESTS == false ]
-then
-# Run the host unit tests.
-mkdir -p "${LOG_DIR_BASE}/unit_tests"
-  ${TIMEOUT[@]} 30s "$OUT/host_fake_clang/unit_tests" \
-    --gtest_output="xml:${LOG_DIR_BASE}/unit_tests/sponge_log.xml" \
-    | tee "${LOG_DIR_BASE}/unit_tests/sponge_log.log"
 fi
 
 if [ $USE_FVP == false ]

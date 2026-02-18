@@ -124,7 +124,7 @@ bool arch_vm_init_mm(struct vm *vm, struct mpool *ppool)
 	ret = ret && mm_vm_init(&vm->arch.ptable_ns, vm->id, ppool);
 #endif
 
-	return ret && arch_vm_iommu_init_mm(vm, ppool);
+	return ret;
 }
 
 bool arch_vm_identity_prepare(struct vm_locked vm_locked, paddr_t begin,
@@ -225,13 +225,13 @@ bool arch_vm_mem_get_mode(struct vm_locked vm_locked, ipaddr_t begin,
 		MM_MODE_INVALID | MM_MODE_UNOWNED | MM_MODE_SHARED;
 
 	/* If the region is fully unmapped in the secure IPA space. */
-	if ((ret == true) && ((*mode & mask) == mask)) {
+	if (ret && ((*mode & mask) == mask)) {
 		/* Look up the non-secure IPA space. */
 		ret = mm_vm_get_mode(&vm_locked.vm->arch.ptable_ns, begin, end,
 				     &mode2);
 
 		/* If region is fully mapped in the non-secure IPA space. */
-		if ((ret == true) && ((mode2 & mask) != mask)) {
+		if (ret && ((mode2 & mask) != mask)) {
 			*mode = mode2;
 		}
 	}
@@ -299,4 +299,90 @@ bool arch_vm_iommu_mm_identity_map(struct vm_locked vm_locked, paddr_t begin,
 				dma_device_id);
 
 	return true;
+}
+
+void arch_vm_fini_mm(struct vm *vm, struct mpool *ppool)
+{
+	if (vm->el0_partition) {
+		mm_ptable_fini(&vm->ptable, ppool);
+		return;
+	}
+
+	mm_vm_fini(&vm->ptable, ppool);
+
+#if SECURE_WORLD == 1
+	mm_vm_fini(&vm->arch.ptable_ns, ppool);
+#endif
+}
+
+void arch_vm_iommu_fini_mm(struct vm *vm, struct mpool *ppool)
+{
+	if (vm->el0_partition) {
+		return;
+	}
+
+	for (uint8_t k = 0; k < vm->dma_device_count; k++) {
+		/*
+		 * Hafnium maintains an independent set of page tables for each
+		 * DMA device that is upstream of given VM.
+		 */
+		mm_ptable_fini(&vm->iommu_ptables[k], ppool);
+#if SECURE_WORLD == 1
+		mm_ptable_fini(&vm->arch.iommu_ptables_ns[k], ppool);
+#endif
+	}
+}
+
+bool arch_vm_get_range_by_mode(struct vm_locked vm_locked, uintptr_t *begin,
+			       uintptr_t *end, mm_mode_t mode,
+			       uintptr_t *start_addr, mm_mode_t *ptable_mode)
+{
+	bool success;
+
+	/*
+	 * Different page tables and address types depending on
+	 * partition exception level.
+	 */
+	if (vm_locked.vm->el0_partition) {
+		struct mm_ptable *ptable = &vm_locked.vm->ptable;
+		vaddr_t start_vaddr = va_init(*start_addr);
+		vaddr_t begin_vaddr;
+		vaddr_t end_vaddr;
+
+		success = mm_get_range_by_mode(ptable, &begin_vaddr, &end_vaddr,
+					       mode, &start_vaddr, ptable_mode);
+
+		if (success) {
+			*start_addr = va_addr(start_vaddr);
+			*begin = va_addr(begin_vaddr);
+			*end = va_addr(end_vaddr);
+		}
+	} else {
+		struct mm_ptable *ptable = &vm_locked.vm->ptable;
+		ipaddr_t start_ipaddr = ipa_init(*start_addr);
+		ipaddr_t begin_ipaddr;
+		ipaddr_t end_ipaddr;
+
+#if SECURE_WORLD == 1
+		/*
+		 * If the requested mode is NS, traverse the page
+		 * tables managing the NS IPA space of target SP.
+		 */
+		if ((mode & MM_MODE_NS) != 0U) {
+			ptable = &vm_locked.vm->arch.ptable_ns;
+		}
+#endif
+
+		success = mm_vm_get_range_by_mode(ptable, &begin_ipaddr,
+						  &end_ipaddr, mode,
+						  &start_ipaddr, ptable_mode);
+
+		if (success) {
+			*start_addr = ipa_addr(start_ipaddr);
+			*begin = ipa_addr(begin_ipaddr);
+			*end = ipa_addr(end_ipaddr);
+		}
+	}
+
+	return success;
 }

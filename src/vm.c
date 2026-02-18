@@ -53,15 +53,55 @@ static bool vm_init_mm(struct vm *vm, struct mpool *ppool)
 	return arch_vm_init_mm(vm, ppool) && arch_vm_iommu_init_mm(vm, ppool);
 }
 
+static bool vm_init_helper(struct vm *vm, ffa_id_t id,
+			   ffa_vcpu_count_t vcpu_count, struct mpool *ppool,
+			   bool el0_partition, uint8_t dma_device_count)
+{
+	uint32_t i;
+	size_t vcpu_ppool_entries = (align_up(sizeof(struct vcpu) * vcpu_count,
+					      MM_PPOOL_ENTRY_SIZE) /
+				     MM_PPOOL_ENTRY_SIZE);
+
+	memset_s(vm, sizeof(*vm), 0, sizeof(*vm));
+
+	sl_init(&vm->lock);
+
+	vm->id = id;
+	vm->vcpu_count = vcpu_count;
+
+	/* Reallocate from memory pool */
+	vm->vcpus = (struct vcpu *)mpool_alloc_contiguous(
+		ppool, vcpu_ppool_entries, 1);
+	CHECK(vm->vcpus != NULL);
+
+	vm->mailbox.state = MAILBOX_STATE_EMPTY;
+	vm->el0_partition = el0_partition;
+	vm->dma_device_count = dma_device_count;
+
+	if (!vm_init_mm(vm, ppool)) {
+		dlog_error("Failed to (re)build page tables\n");
+		return false;
+	}
+
+	/*
+	 * Do basic initialization of vCPUs, i.e. All vCPUs of the partition
+	 * shall be in CREATED state.
+	 */
+	for (i = 0; i < vcpu_count; i++) {
+		vcpu_init(vm_get_vcpu(vm, i), vm);
+	}
+
+	vm_notifications_init(vm);
+	list_init(&vm->boot_list_node);
+
+	return true;
+}
+
 struct vm *vm_init(ffa_id_t id, ffa_vcpu_count_t vcpu_count,
 		   struct mpool *ppool, bool el0_partition,
 		   uint8_t dma_device_count)
 {
-	uint32_t i;
 	struct vm *vm;
-	size_t vcpu_ppool_entries = (align_up(sizeof(struct vcpu) * vcpu_count,
-					      MM_PPOOL_ENTRY_SIZE) /
-				     MM_PPOOL_ENTRY_SIZE);
 
 	if (id == HF_OTHER_WORLD_ID) {
 		CHECK(el0_partition == false);
@@ -74,34 +114,12 @@ struct vm *vm_init(ffa_id_t id, ffa_vcpu_count_t vcpu_count,
 		vm = &vms[vm_index];
 	}
 
-	memset_s(vm, sizeof(*vm), 0, sizeof(*vm));
-
-	sl_init(&vm->lock);
-
-	vm->id = id;
-	vm->vcpu_count = vcpu_count;
-
-	vm->vcpus = (struct vcpu *)mpool_alloc_contiguous(
-		ppool, vcpu_ppool_entries, 1);
-	CHECK(vm->vcpus != NULL);
-
-	vm->mailbox.state = MAILBOX_STATE_EMPTY;
-	atomic_init(&vm->aborting, false);
-	vm->el0_partition = el0_partition;
-	vm->dma_device_count = dma_device_count;
-
-	if (!vm_init_mm(vm, ppool)) {
-		return NULL;
+	if (vm_init_helper(vm, id, vcpu_count, ppool, el0_partition,
+			   dma_device_count)) {
+		return vm;
 	}
 
-	/* Do basic initialization of vCPUs. */
-	for (i = 0; i < vcpu_count; i++) {
-		vcpu_init(vm_get_vcpu(vm, i), vm);
-	}
-
-	vm_notifications_init(vm, vcpu_count, ppool);
-	list_init(&vm->boot_list_node);
-	return vm;
+	return NULL;
 }
 
 bool vm_init_next(ffa_vcpu_count_t vcpu_count, struct mpool *ppool,
@@ -119,6 +137,32 @@ bool vm_init_next(ffa_vcpu_count_t vcpu_count, struct mpool *ppool,
 		return false;
 	}
 	++vm_count;
+
+	return true;
+}
+
+bool vm_reinit(struct vm *vm, struct mpool *ppool)
+{
+	size_t vcpu_ppool_entries;
+	bool ret;
+
+	CHECK(vm != NULL);
+
+	vcpu_ppool_entries = (align_up(sizeof(struct vcpu) * (vm->vcpu_count),
+				       MM_PPOOL_ENTRY_SIZE) /
+			      MM_PPOOL_ENTRY_SIZE);
+
+	/* Free the chunk of memory and add back to memory pool. */
+	assert(vm->vcpus != NULL);
+	mpool_add_chunk(ppool, vm->vcpus, vcpu_ppool_entries);
+
+	ret = vm_init_helper(vm, vm->id, vm->vcpu_count, ppool,
+			     vm->el0_partition, vm->dma_device_count);
+
+	if (!ret) {
+		dlog_error("Failed to re-initialize VM.\n");
+		return false;
+	}
 
 	return true;
 }
@@ -356,6 +400,15 @@ void vm_ptable_defrag(struct vm_locked vm_locked, struct mpool *ppool)
 }
 
 /**
+ * Free all page tables associated with a partition.
+ */
+void vm_free_ptables(struct vm *vm, struct mpool *ppool)
+{
+	arch_vm_fini_mm(vm, ppool);
+	arch_vm_iommu_fini_mm(vm, ppool);
+}
+
+/**
  * Unmaps the hypervisor pages from the given page table.
  */
 bool vm_unmap_hypervisor(struct vm_locked vm_locked, struct mpool *ppool)
@@ -369,6 +422,64 @@ bool vm_unmap_hypervisor(struct vm_locked vm_locked, struct mpool *ppool)
 			ppool) &&
 	       vm_unmap(vm_locked, layout_stacks_begin(), layout_stacks_end(),
 			ppool);
+}
+
+void vm_unmap_rxtx(struct vm_locked vm_locked, struct mpool *ppool)
+{
+	struct vm *vm = vm_locked.vm;
+	struct mm_stage1_locked mm_stage1_locked;
+	paddr_t send_pa_begin;
+	paddr_t send_pa_end;
+	paddr_t recv_pa_begin;
+	paddr_t recv_pa_end;
+
+	assert(vm != NULL);
+	assert(ppool != NULL);
+
+	if (vm->mailbox.send == NULL || vm->mailbox.recv == NULL) {
+		return;
+	}
+
+	/* Reset page table entries only for virtual FF-A instances. */
+	if (!vm_id_is_current_world(vm->id)) {
+		return;
+	}
+
+	/* Currently a mailbox size of 1 page is assumed. */
+	send_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.send));
+	send_pa_end = pa_add(send_pa_begin, HF_MAILBOX_SIZE);
+	recv_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.recv));
+	recv_pa_end = pa_add(recv_pa_begin, HF_MAILBOX_SIZE);
+
+	mm_stage1_locked = mm_lock_stage1();
+
+	/*
+	 * Set the memory region of the buffers back to the default mode
+	 * for the VM. Since this memory region was already mapped for
+	 * the RXTX buffers we can safely remap them.
+	 */
+	CHECK(vm_identity_map(vm_locked, send_pa_begin, send_pa_end,
+			      MM_MODE_R | MM_MODE_W | MM_MODE_X, ppool, NULL));
+
+	CHECK(vm_identity_map(vm_locked, recv_pa_begin, recv_pa_end,
+			      MM_MODE_R | MM_MODE_W | MM_MODE_X, ppool, NULL));
+
+	/* Unmap the buffers in the partition manager. */
+	CHECK(mm_unmap(mm_stage1_locked, send_pa_begin, send_pa_end, ppool));
+	CHECK(mm_unmap(mm_stage1_locked, recv_pa_begin, recv_pa_end, ppool));
+
+	vm->mailbox.send = NULL;
+	vm->mailbox.recv = NULL;
+
+	mm_unlock_stage1(&mm_stage1_locked);
+}
+
+void vm_unmap_memory_regions(struct vm_locked vm_locked, struct mpool *ppool)
+{
+	vm_unmap_rxtx(vm_locked, ppool);
+
+	/* Free all page table entries associated with current VM. */
+	vm_free_ptables(vm_locked.vm, ppool);
 }
 
 /**
@@ -407,66 +518,20 @@ static struct notifications *vm_get_notifications(struct vm_locked vm_locked,
 }
 
 /*
- * Dynamically allocate per_vcpu_notifications structure for a given VM.
- */
-static void vm_notifications_init_per_vcpu_notifications(
-	struct vm *vm, ffa_vcpu_count_t vcpu_count, struct mpool *ppool)
-{
-	size_t notif_ppool_entries =
-		(align_up(sizeof(struct notifications_state) * vcpu_count,
-			  MM_PPOOL_ENTRY_SIZE) /
-		 MM_PPOOL_ENTRY_SIZE);
-
-	/*
-	 * Allow for function to be called on already initialized VMs but those
-	 * that require notification structure to be cleared.
-	 */
-	if (vm->notifications.from_sp.per_vcpu == NULL) {
-		assert(vm->notifications.from_vm.per_vcpu == NULL);
-		assert(vcpu_count != 0);
-		CHECK(ppool != NULL);
-		vm->notifications.from_sp.per_vcpu =
-			(struct notifications_state *)mpool_alloc_contiguous(
-				ppool, notif_ppool_entries, 1);
-		CHECK(vm->notifications.from_sp.per_vcpu != NULL);
-
-		vm->notifications.from_vm.per_vcpu =
-			(struct notifications_state *)mpool_alloc_contiguous(
-				ppool, notif_ppool_entries, 1);
-		CHECK(vm->notifications.from_vm.per_vcpu != NULL);
-	} else {
-		assert(vm->notifications.from_vm.per_vcpu != NULL);
-	}
-
-	memset_s(vm->notifications.from_sp.per_vcpu,
-		 sizeof(*(vm->notifications.from_sp.per_vcpu)) * vcpu_count, 0,
-		 sizeof(*(vm->notifications.from_sp.per_vcpu)) * vcpu_count);
-	memset_s(vm->notifications.from_vm.per_vcpu,
-		 sizeof(*(vm->notifications.from_vm.per_vcpu)) * vcpu_count, 0,
-		 sizeof(*(vm->notifications.from_vm.per_vcpu)) * vcpu_count);
-}
-
-/*
- * Initializes the notifications structure.
- */
-static void vm_notifications_init_bindings(struct notifications *notifications)
-{
-	for (uint32_t i = 0U; i < MAX_FFA_NOTIFICATIONS; i++) {
-		notifications->bindings_sender_id[i] = HF_INVALID_VM_ID;
-	}
-}
-
-/*
  * Initialize notification related structures for a VM.
  */
-void vm_notifications_init(struct vm *vm, ffa_vcpu_count_t vcpu_count,
-			   struct mpool *ppool)
+void vm_notifications_init(struct vm *vm)
 {
-	vm_notifications_init_per_vcpu_notifications(vm, vcpu_count, ppool);
+	/* Basic initialization of the notifications structure.
+	 * Initialize bindings for SP->VM and VM->VM in a single pass.
+	 */
+	struct notifications *from_sp = &vm->notifications.from_sp;
+	struct notifications *from_vm = &vm->notifications.from_vm;
 
-	/* Basic initialization of the notifications structure. */
-	vm_notifications_init_bindings(&vm->notifications.from_sp);
-	vm_notifications_init_bindings(&vm->notifications.from_vm);
+	for (uint32_t i = 0U; i < MAX_FFA_NOTIFICATIONS; ++i) {
+		from_sp->bindings_sender_id[i] = HF_INVALID_VM_ID;
+		from_vm->bindings_sender_id[i] = HF_INVALID_VM_ID;
+	}
 }
 
 /**
@@ -480,13 +545,6 @@ bool vm_are_notifications_pending(struct vm_locked vm_locked, bool from_vm,
 	CHECK(vm_locked.vm != NULL);
 
 	to_check = vm_get_notifications(vm_locked, from_vm);
-
-	/* Check if there are pending per vcpu notifications */
-	for (uint32_t i = 0U; i < vm_locked.vm->vcpu_count; i++) {
-		if ((to_check->per_vcpu[i].pending & notifications) != 0U) {
-			return true;
-		}
-	}
 
 	/* Check if there are global pending notifications */
 	return (to_check->global.pending & notifications) != 0U;
@@ -512,26 +570,9 @@ bool vm_are_fwk_notifications_pending(struct vm_locked vm_locked)
 	return vm_locked.vm->notifications.framework.pending != 0ULL;
 }
 
-/**
- * Checks if there are pending per-vCPU notifications, in a specific vCPU either
- * from SPs or from VMs.
- */
-bool vm_are_per_vcpu_notifications_pending(struct vm_locked vm_locked,
-					   ffa_vcpu_index_t vcpu_id)
-{
-	CHECK(vcpu_id < vm_locked.vm->vcpu_count);
-
-	return vm_get_notifications(vm_locked, true)
-			       ->per_vcpu[vcpu_id]
-			       .pending != 0ULL ||
-	       vm_get_notifications(vm_locked, false)
-			       ->per_vcpu[vcpu_id]
-			       .pending != 0ULL;
-}
-
 bool vm_are_notifications_enabled(struct vm *vm)
 {
-	return vm->notifications.enabled == true;
+	return vm->notifications.enabled;
 }
 
 bool vm_locked_are_notifications_enabled(struct vm_locked vm_locked)
@@ -641,18 +682,15 @@ bool vm_is_notifications_pending_count_zero(void)
 }
 
 /**
- * Checks that all provided notifications are bound to the specified sender, and
- * are per VCPU or global, as specified.
+ * Checks that all provided notifications are bound to the specified sender.
+ * Per-vCPU notifications are not supported.
  */
 bool vm_notifications_validate_binding(struct vm_locked vm_locked,
 				       bool is_from_vm, ffa_id_t sender_id,
-				       ffa_notifications_bitmap_t notifications,
-				       bool is_per_vcpu)
+				       ffa_notifications_bitmap_t notifications)
 {
-	return vm_notifications_validate_bound_sender(
-		       vm_locked, is_from_vm, sender_id, notifications) &&
-	       vm_notifications_validate_per_vcpu(vm_locked, is_from_vm,
-						  is_per_vcpu, notifications);
+	return vm_notifications_validate_bound_sender(vm_locked, is_from_vm,
+						      sender_id, notifications);
 }
 
 /**
@@ -661,8 +699,7 @@ bool vm_notifications_validate_binding(struct vm_locked vm_locked,
  */
 void vm_notifications_update_bindings(struct vm_locked vm_locked,
 				      bool is_from_vm, ffa_id_t sender_id,
-				      ffa_notifications_bitmap_t notifications,
-				      bool is_per_vcpu)
+				      ffa_notifications_bitmap_t notifications)
 {
 	CHECK(vm_locked.vm != NULL);
 	struct notifications *to_update =
@@ -672,16 +709,6 @@ void vm_notifications_update_bindings(struct vm_locked vm_locked,
 		if (vm_is_notification_bit_set(notifications, i)) {
 			to_update->bindings_sender_id[i] = sender_id;
 		}
-	}
-
-	/*
-	 * Set notifications if they are per VCPU, else clear them as they are
-	 * global.
-	 */
-	if (is_per_vcpu) {
-		to_update->bindings_per_vcpu |= notifications;
-	} else {
-		to_update->bindings_per_vcpu &= ~notifications;
 	}
 }
 
@@ -703,18 +730,6 @@ bool vm_notifications_validate_bound_sender(
 	return true;
 }
 
-bool vm_notifications_validate_per_vcpu(struct vm_locked vm_locked,
-					bool is_from_vm, bool is_per_vcpu,
-					ffa_notifications_bitmap_t notif)
-{
-	CHECK(vm_locked.vm != NULL);
-	struct notifications *to_check =
-		vm_get_notifications(vm_locked, is_from_vm);
-
-	return is_per_vcpu ? (~to_check->bindings_per_vcpu & notif) == 0U
-			   : (to_check->bindings_per_vcpu & notif) == 0U;
-}
-
 static void vm_notifications_state_set(struct notifications_state *state,
 				       ffa_notifications_bitmap_t notifications)
 {
@@ -732,18 +747,17 @@ static void vm_notifications_state_set(struct notifications_state *state,
 
 void vm_notifications_partition_set_pending(
 	struct vm_locked vm_locked, bool is_from_vm,
-	ffa_notifications_bitmap_t notifications, ffa_vcpu_index_t vcpu_id,
-	bool is_per_vcpu)
+	ffa_notifications_bitmap_t notifications)
 {
 	struct notifications *to_set;
 	struct notifications_state *state;
 
 	CHECK(vm_locked.vm != NULL);
-	CHECK(vcpu_id < vm_locked.vm->vcpu_count);
 
 	to_set = vm_get_notifications(vm_locked, is_from_vm);
 
-	state = is_per_vcpu ? &to_set->per_vcpu[vcpu_id] : &to_set->global;
+	/* Per-vCPU support removed; always set global notification state. */
+	state = &to_set->global;
 
 	vm_notifications_state_set(state, notifications);
 }
@@ -793,21 +807,18 @@ static ffa_notifications_bitmap_t vm_notifications_state_get_pending(
 }
 
 /**
- * Get global and per-vCPU notifications for the given vCPU ID.
+ * Get global notifications for the given vCPU ID.
  */
 ffa_notifications_bitmap_t vm_notifications_partition_get_pending(
-	struct vm_locked vm_locked, bool is_from_vm, ffa_vcpu_index_t vcpu_id)
+	struct vm_locked vm_locked, bool is_from_vm)
 {
 	ffa_notifications_bitmap_t to_ret;
 	struct notifications *to_get;
 
 	assert(vm_locked.vm != NULL);
 	to_get = vm_get_notifications(vm_locked, is_from_vm);
-	assert(vcpu_id < vm_locked.vm->vcpu_count);
 
 	to_ret = vm_notifications_state_get_pending(&to_get->global);
-	to_ret |=
-		vm_notifications_state_get_pending(&to_get->per_vcpu[vcpu_id]);
 
 	return to_ret;
 }
@@ -898,9 +909,8 @@ static bool vm_insert_notification_info_list(
  * Returns true if successfully added to the list.
  */
 static bool vm_notifications_state_info_get(
-	struct notifications_state *state, ffa_id_t vm_id, bool is_per_vcpu,
-	ffa_vcpu_index_t vcpu_id, uint16_t *ids, uint32_t *ids_count,
-	uint32_t *lists_sizes, uint32_t *lists_count,
+	struct notifications_state *state, ffa_id_t vm_id, uint16_t *ids,
+	uint32_t *ids_count, uint32_t *lists_sizes, uint32_t *lists_count,
 	const uint32_t ids_max_count,
 	enum notifications_info_get_state *info_get_state)
 {
@@ -913,9 +923,10 @@ static bool vm_notifications_state_info_get(
 		return false;
 	}
 
-	if (!vm_insert_notification_info_list(
-		    vm_id, is_per_vcpu, vcpu_id, ids, ids_count, lists_sizes,
-		    lists_count, ids_max_count, info_get_state)) {
+	/* Per-vCPU notifications deprecated: insert only the VM entry. */
+	if (!vm_insert_notification_info_list(vm_id, false, 0, ids, ids_count,
+					      lists_sizes, lists_count,
+					      ids_max_count, info_get_state)) {
 		return false;
 	}
 
@@ -1000,28 +1011,22 @@ void vm_notifications_info_get_pending(
 	 * Perform info get for global notifications, before doing it for
 	 * per-vCPU.
 	 */
-	vm_notifications_state_info_get(&notifications->global,
-					vm_locked.vm->id, false, 0, ids,
-					ids_count, lists_sizes, lists_count,
-					ids_max_count, info_get_state);
+	vm_notifications_state_info_get(
+		&notifications->global, vm_locked.vm->id, ids, ids_count,
+		lists_sizes, lists_count, ids_max_count, info_get_state);
 
-	for (ffa_vcpu_count_t i = 0; i < vm_locked.vm->vcpu_count; i++) {
-		struct vcpu *vcpu = vm_get_vcpu(vm_locked.vm, i);
-		bool per_vcpu_added;
-
-		per_vcpu_added = vm_notifications_state_info_get(
-			&notifications->per_vcpu[i], vm_locked.vm->id, true, i,
-			ids, ids_count, lists_sizes, lists_count, ids_max_count,
-			info_get_state);
-		/*
-		 * IPIs can only be pending for partitions at the
-		 * current virtual FF-A instance.
-		 */
-		if (vm_id_is_current_world(vm_locked.vm->id)) {
+	if (vm_id_is_current_world(vm_locked.vm->id)) {
+		for (ffa_vcpu_count_t i = 0; i < vm_locked.vm->vcpu_count;
+		     i++) {
+			struct vcpu *vcpu = vm_get_vcpu(vm_locked.vm, i);
+			/*
+			 * per_vcpu_added = false:
+			 * per-vCPU notifications unsupported.
+			 */
 			vm_interrupts_info_get(vcpu, vm_locked.vm->id, i, ids,
 					       ids_count, lists_sizes,
 					       lists_count, ids_max_count,
-					       info_get_state, per_vcpu_added);
+					       info_get_state, false);
 		}
 	}
 }
@@ -1039,9 +1044,9 @@ bool vm_notifications_info_get(struct vm_locked vm_locked, uint16_t *ids,
 
 	/* Get info of pending notifications from the framework. */
 	vm_notifications_state_info_get(&vm_locked.vm->notifications.framework,
-					vm_locked.vm->id, false, 0, ids,
-					ids_count, lists_sizes, lists_count,
-					ids_max_count, &current_state);
+					vm_locked.vm->id, ids, ids_count,
+					lists_sizes, lists_count, ids_max_count,
+					&current_state);
 
 	/* Get info of pending notifications from SPs. */
 	vm_notifications_info_get_pending(vm_locked, false, ids, ids_count,
@@ -1064,9 +1069,9 @@ bool vm_notifications_info_get(struct vm_locked vm_locked, uint16_t *ids,
 /**
  * Checks VM's messaging method support.
  */
-bool vm_supports_messaging_method(struct vm *vm, uint16_t msg_method)
+bool vm_supports_messaging_method(struct vm *vm, uint16_t messaging_method)
 {
-	return (vm->messaging_method & msg_method) != 0;
+	return (vm->messaging_method & messaging_method) != 0;
 }
 
 /**
@@ -1257,4 +1262,117 @@ void vm_update_boot(struct vm *vm)
 	current_vm->boot_order > vm->boot_order
 		? list_prepend(&current_vm->boot_list_node, &vm->boot_list_node)
 		: list_append(&current_vm->boot_list_node, &vm->boot_list_node);
+}
+
+/**
+ * Light weight read operation. Its safe to access the state without a lock.
+ * The atomic primitive ensures any update by another CPU to this field is
+ * visible.
+ */
+enum vm_state vm_read_state(struct vm *vm)
+{
+	return __atomic_load_n(&vm->state, __ATOMIC_ACQUIRE);
+}
+
+/* Internal helper. Not safe to write to the state field without a lock. */
+static void vm_write_state(struct vm *vm, enum vm_state new_state)
+{
+	__atomic_store_n(&vm->state, new_state, __ATOMIC_RELEASE);
+}
+
+static inline const char *vm_state_print_name(enum vm_state state)
+{
+	switch (state) {
+	case VM_STATE_NULL:
+		return "VM_STATE_NULL";
+	case VM_STATE_CREATED:
+		return "VM_STATE_CREATED";
+	case VM_STATE_RUNNING:
+		return "VM_STATE_RUNNING";
+	case VM_STATE_ABORTING:
+		return "VM_STATE_ABORTING";
+	}
+}
+
+/**
+ * Perform legal transitions between various states of a VM. The caller is
+ * expected to hold the VM's lock.
+ *
+ * The following state transitions are valid:
+ * NULL     -> CREATED   : Hafnium successfully initialized the VM.
+ * CREATED  -> RUNNING   : The first execution context has been allocated CPU
+ *                         cycles.
+ * RUNNING  -> ABORTING  : An execution context of VM encountered fatal error.
+ * ABORTING -> NULL      : Hafnium destroyed the VM.
+ * ABORTING -> CREATED   : Hafnium has reinitialized the VM with the aim of
+ *                         restarting it.
+ *
+ * Return true if the transition is valid and the state was updated, false
+ * otherwise.
+ */
+bool vm_set_state(struct vm_locked vm_locked, enum vm_state to_state)
+{
+	struct vm *vm = vm_locked.vm;
+	enum vm_state from_state;
+	bool ret = false;
+
+	assert(vm != NULL);
+	from_state = vm_read_state(vm);
+
+	if (to_state == from_state) {
+		return true;
+	}
+
+	switch (from_state) {
+	case VM_STATE_NULL:
+		if (to_state == VM_STATE_CREATED) {
+			ret = true;
+		}
+		break;
+	case VM_STATE_CREATED:
+		if (to_state == VM_STATE_RUNNING ||
+		    to_state == VM_STATE_ABORTING) {
+			ret = true;
+		}
+		break;
+	case VM_STATE_RUNNING:
+		if (to_state == VM_STATE_ABORTING) {
+			ret = true;
+		}
+		break;
+	case VM_STATE_ABORTING:
+		if (to_state == VM_STATE_NULL || to_state == VM_STATE_CREATED) {
+			ret = true;
+		}
+		break;
+	default:
+		ret = false;
+		break;
+	}
+
+	if (ret) {
+		vm_write_state(vm, to_state);
+	} else {
+		dlog_error("Partition %#x transition from %s to %s failed.\n",
+			   vm->id, vm_state_print_name(vm->state),
+			   vm_state_print_name(to_state));
+	}
+
+	return ret;
+}
+
+/**
+ * If a VM is not in NULL state, then it is discoverable.
+ */
+bool vm_is_discoverable(struct vm *vm)
+{
+	return vm_read_state(vm) != VM_STATE_NULL;
+}
+
+bool vm_get_range_by_mode(struct vm_locked vm_locked, uintptr_t *begin,
+			  uintptr_t *end, mm_mode_t mode, uintptr_t *start_addr,
+			  mm_mode_t *ptable_mode)
+{
+	return arch_vm_get_range_by_mode(vm_locked, begin, end, mode,
+					 start_addr, ptable_mode);
 }

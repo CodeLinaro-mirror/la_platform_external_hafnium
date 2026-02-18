@@ -40,6 +40,7 @@ execute_test() {
 USE_PARITY=false
 CODE_COVERAGE=false
 RUN_TO_COMPLETION=false
+HFTEST_LOG_LEVEL="INFO"  # Default log level
 
 USAGE="Use --parity to run EL3 SPMC testsuite;"
 USAGE+=" --code-coverage to enable code coverage;"
@@ -53,6 +54,8 @@ do
     --code-coverage) CODE_COVERAGE=true
       ;;
     --run-to-completion) RUN_TO_COMPLETION=true
+      ;;
+    --debug) HFTEST_LOG_LEVEL="DEBUG"
       ;;
     -h) echo $USAGE
 	exit 1
@@ -81,7 +84,9 @@ if [ "$CODE_COVERAGE" = true ]; then
 	HFTEST_TIMEOUT="2400s"
 fi
 
-HFTEST=(${TIMEOUT[@]} $HFTEST_TIMEOUT ./test/hftest/hftest.py)
+DRIVER="fvp"
+
+HFTEST=(${TIMEOUT[@]} $HFTEST_TIMEOUT ./test/hftest/drivers/hftest.py $DRIVER)
 
 SPMC_PATH="$OUT/secure_aem_v8a_fvp_vhe_clang"
 HYPERVISOR_PATH="$OUT/aem_v8a_fvp_vhe_clang"
@@ -89,7 +94,10 @@ HFTEST+=(--out_partitions $OUT/secure_aem_v8a_fvp_vhe_vm_clang)
 
 HFTEST+=(--log "$LOG_DIR_BASE")
 
-HFTEST+=(--spmc "$SPMC_PATH/hafnium.bin" --driver=fvp)
+HFTEST+=(--spmc "$SPMC_PATH/hafnium.bin")
+
+# Add hftest loglevel argument
+HFTEST+=(--log-level "$HFTEST_LOG_LEVEL")
 
 if [ "$CODE_COVERAGE" = true ]; then
   source $KOKORO_DIR/qa-code-coverage.sh
@@ -130,6 +138,9 @@ execute_test HFTEST --hypervisor "$HYPERVISOR_PATH/hafnium.bin" \
 
 execute_test HFTEST --hypervisor "$HYPERVISOR_PATH/hafnium.bin" \
                  --partitions_json test/vmapi/ffa_secure_partitions/ffa_both_world_partitions_sel1_up_test.json
+
+execute_test HFTEST --hypervisor "$HYPERVISOR_PATH/hafnium.bin" \
+                 --partitions_json test/vmapi/primary_with_secondaries/sp_lifecycle_support.json
 
 if [ "$CODE_COVERAGE" = true ]; then
   create_configuration_file

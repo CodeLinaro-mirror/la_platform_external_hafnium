@@ -26,6 +26,9 @@
 /** Maximum number of pending virtual interrupts in the queue per vCPU. */
 #define VINT_QUEUE_MAX 10
 
+/**
+ * Refer section 7.2 of the FF-A v1.3 ALP2 specification.
+ */
 enum vcpu_state {
 	/** The vCPU is switched off. */
 	VCPU_STATE_OFF,
@@ -50,6 +53,24 @@ enum vcpu_state {
 
 	/** The vCPU has aborted. */
 	VCPU_STATE_ABORTED,
+
+	/** The vCPU is in NULL state. */
+	VCPU_STATE_NULL,
+
+	/** The vCPU has been stopped by partition manager. */
+	VCPU_STATE_STOPPED,
+
+	/**
+	 * The partition manager has allocated all required resources to
+	 * initialize the vCPU.
+	 */
+	VCPU_STATE_CREATED,
+
+	/** The vCPU has been allocated CPU cycles to initialize itself. */
+	VCPU_STATE_STARTING,
+
+	/** The vCPU is currently executing to stop itself. */
+	VCPU_STATE_STOPPING,
 };
 
 /** Refer to section 7 of the FF-A v1.1 EAC0 spec. */
@@ -232,6 +253,18 @@ struct vcpu {
 	 * handled by this vCPU.
 	 */
 	enum power_mgmt_operation pwr_mgmt_op;
+
+	/**
+	 * This field is used by SPMC to keep track of an endpoints's vCPU that
+	 * was executing before the current vCPU aborted and eventually
+	 * restarted. Once the current vCPU successfully initializes itself upon
+	 * restart, SPMC will resume the halted vCPU.
+	 * Assuming SPx is the aborting partition, some common scenarios are:
+	 *  - SPy allocated CPU cycles to SPx (either FFA_RUN or a direct
+	 *    request message.
+	 *  - SPy was preempted by a secure interrupt whose target is SPx.
+	 */
+	struct vcpu *halted_vcpu;
 };
 
 /** Encapsulates a vCPU whose lock is held. */
@@ -249,7 +282,7 @@ struct vcpu_locked vcpu_lock(struct vcpu *vcpu);
 struct two_vcpu_locked vcpu_lock_both(struct vcpu *vcpu1, struct vcpu *vcpu2);
 void vcpu_unlock(struct vcpu_locked *locked);
 void vcpu_init(struct vcpu *vcpu, struct vm *vm);
-void vcpu_on(struct vcpu_locked vcpu, ipaddr_t entry, uintreg_t arg);
+void vcpu_prepare(struct vcpu_locked vcpu, ipaddr_t entry, uintreg_t arg);
 ffa_vcpu_index_t vcpu_index(const struct vcpu *vcpu);
 bool vcpu_is_off(struct vcpu_locked vcpu);
 bool vcpu_secondary_reset_and_start(struct vcpu_locked vcpu_locked,
@@ -260,6 +293,9 @@ bool vcpu_handle_page_fault(const struct vcpu *current,
 
 void vcpu_set_phys_core_idx(struct vcpu *vcpu);
 void vcpu_set_boot_info_gp_reg(struct vcpu *vcpu);
+
+void vcpu_bootstrap(const struct vcpu_locked locked, struct cpu *cpu,
+		    bool set_phys_idx);
 
 static inline void vcpu_call_chain_extend(struct vcpu_locked vcpu1_locked,
 					  struct vcpu_locked vcpu2_locked)
@@ -311,6 +347,13 @@ static inline void vcpu_virt_interrupt_set_type(struct interrupts *interrupts,
 	}
 }
 
+/* Reset runtime model and scheduling mode. */
+static inline void vcpu_reset_mode(struct vcpu_locked vcpu_locked)
+{
+	vcpu_locked.vcpu->scheduling_mode = NONE;
+	vcpu_locked.vcpu->rt_model = RTM_NONE;
+}
+
 uint32_t vcpu_virt_interrupt_irq_count_get(struct vcpu_locked vcpu_locked);
 uint32_t vcpu_virt_interrupt_fiq_count_get(struct vcpu_locked vcpu_locked);
 uint32_t vcpu_virt_interrupt_count_get(struct vcpu_locked vcpu_locked);
@@ -331,3 +374,4 @@ void vcpu_dir_req_set_state(struct vcpu_locked target_locked, bool is_ffa_req2,
 			    ffa_id_t sender_vm_id, struct ffa_value args);
 
 void vcpu_dir_req_reset_state(struct vcpu_locked vcpu_locked);
+bool vcpu_state_set(struct vcpu_locked vcpu_locked, enum vcpu_state to);

@@ -275,13 +275,24 @@ base address `0x0 0xff000000` and size `0x1000000`.
 
 The interrupt-controller node contains the address ranges of GICD and GICR
 so that non-contiguous GICR frames can be probed during boot flow. The GICD
-address is defined in the first cell, followed by the GICR addresses.
+addresses are defined first in the cells, followed by the GICR addresses, then
+SPI ID ranges for all chips.
+"distributor-regions" is used to define the number of GICD addresses.
 "redistributor-regions" is used to define the number of GICR addresses.
+"spi_regions" is used to define the number of SPI ID ranges.
 
 This node is optional. When absent, the default configuration assumes there is
-one redistributor region. The default GICD memory range is from ``GICD_BASE``
-to ``GICD_BASE + GICD_SIZE``. The default GICR memory range is from
-``GICR_BASE`` to ``GICR_BASE + GICR_FRAMES * GIC_REDIST_SIZE_PER_PE``.
+one distributor, redistributor and SPI region.
+The default GICD memory range is from ``GICD_BASE`` to ``GICD_BASE + GICD_SIZE``.
+The default GICR memory range is from ``GICR_BASE`` to ``GICR_BASE + GICR_FRAMES * GIC_REDIST_SIZE_PER_PE``.
+All SPIs are directed to chip 0.
+
+To enable support on multi chip platforms, this node is mandatory. Each chip
+need to have one GICD memory range, one or more GICR memory ranges and one SPI ID range.
+
+The sum of `distributor-regions`, `redistributor-regions` and `spi-regions` must
+equal the number of entries in field `reg`.
+
 
 .. code:: shell
 
@@ -289,20 +300,25 @@ to ``GICD_BASE + GICD_SIZE``. The default GICR memory range is from
 		compatible = "arm,gic-v3";
 		#address-cells = <2>;
 		#size-cells = <1>;
-		#redistributor-regions = <4>;
-		reg = <0x00 0x30000000 0x10000>,	// GICD
+		#distributor-regions = <2>;
+		#redistributor-regions = <2>;
+		#spi-regions = <2>;
+		reg = <0x00 0x30000000 0x10000>,	// GICD 0: Chip 0
+		      <0x10 0x30000000 0x10000>,	// GICD 1: Chip 1
 		      <0x00 0x301C0000 0x400000>,	// GICR 0: Chip 0
 		      <0x10 0x301C0000 0x400000>,	// GICR 1: Chip 1
-		      <0x20 0x301C0000 0x400000>,	// GICR 2: Chip 2
-		      <0x30 0x301C0000 0x400000>;	// GICR 3: Chip 3
+		      <0x00 0x00000020 0x0001DF>,	// SPI: Chip 0
+		      <0x00 0x00000200 0x0001DF>;	// SPI: Chip 1
 	};
 
 The above is an example representation of the referred interrupt controller
 description. The cells are made up of three values. The first two 32-bit values
 make up a 64-bit value representing the address of the GIC redistributor. The
 third value represents the size of this region. In this example,
-redistributor-regions states there are 4 GICR cells. The address of GICR 0 is
-`0x00301C0000` and the size of that region is `0x400000`.
+redistributor-regions states there are 2 GICD cell, GICR cells and SPI cells.
+The address of GICD 0 is `0x0030000000` and the size of that region is `0x10000`.
+The address of GICR 0 is `0x00301C0000` and the size of that region is `0x400000`.
+The SPI block of Chip 0 starts from `0x20` and contains `0x1DF` SPIs.
 
 Secure Partitions Configuration
 -------------------------------
@@ -1154,15 +1170,28 @@ which FF-A endpoints have pending notifications. The receiver scheduler is
 called and informed by the FF-A driver, and it should allocate CPU cycles to the
 receiver.
 
-There are two types of notifications supported:
+The FF-A specification defines two types of notifications:
 
 - Global, which are targeted to an FF-A endpoint and can be handled within any
   of its execution contexts, as determined by the scheduler of the system.
-- Per-vCPU, which are targeted to a FF-A endpoint and to be handled within a
+- Per-vCPU, which are targeted to an FF-A endpoint and to be handled within a
   a specific execution context, as determined by the sender.
 
-The type of a notification is set when invoking FFA_NOTIFICATION_BIND to give
-permissions to the sender.
+.. note::
+
+   Hafnium implements **global notifications only**. Per-vCPU notifications,
+   introduced as an optional feature in FF-A v1.3, are **not supported**.
+   Attempts to use per-vCPU flags or non-zero vCPU IDs with
+   :c:func:`FFA_NOTIFICATION_BIND` or :c:func:`FFA_NOTIFICATION_SET` will be
+   rejected with ``FFA_INVALID_PARAMETERS``.
+   :c:func: `FFA_NOTIFICATION_INFO_GET` can still return per-vCPU information
+   for vCPUs that have pending interrupts (such as IPIs), even though per-vCPU
+   notifications are not supported.
+   See the `Inter-Processor Interrupts`_ section for more details.
+
+The type of a notification is determined by the flags used with
+``FFA_NOTIFICATION_BIND`` in the FF-A specification; however, in Hafnium only
+the global form is accepted.
 
 Notification signaling resorts to two interrupts:
 
@@ -1407,6 +1436,9 @@ The action of SPMC for a secure interrupt depends on: the state of the target
 execution context of the SP that is responsible for handling the interrupt;
 whether the interrupt triggered while execution was in normal world or secure
 world.
+In addition, if the target vCPU is in waiting state the SPMC may not take the action
+to proactively resume the SP. Instead, the SPMC may rely on the Scheduler of the system
+to explicitly provide CPU cycles to the SP.
 
 Secure interrupt signaling mechanisms
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1439,6 +1471,31 @@ running in S-EL2.
 | RUNNING   | ERET,   | NA            | SPMC pends the vIRQ signal and resumes|
 |           | vIRQ    |               | execution context of SP through ERET. |
 +-----------+---------+---------------+---------------------------------------+
+
+Secure Interrupt Handling policy
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Starting with the FF-A v1.3, the system integrator can specify the policy for handling
+secure interrupts in the following cases:
+
+  - the SP is in waiting state when the interrupts triggers.
+  - the SP tried to go back to the waiting state with pending interrupts. The interrupts
+    can be left pending due to implementation defined reasons.
+
+The SP can be configured in such a way the SPMC pends the Schedule
+Receiver Interrupt for the NWd, to inform the scheduler that the SP is in need
+of CPU cycles. In the first case, the SRI is pended when handling the respective IRQ,
+for the latter case, the SRI is triggered when doing the world switch to the NWd.
+The scheduler of the system should handle the SRI as it normally would
+in the flow of FF-A notifications, and it should invoke FFA_NOTIFICATION_INFO_GET.
+The SPMC will include the SP ID and the respective vCPU ID that needs to be resumed
+for handling of Secure Interrupts.
+
+If none of the policies are used, the SPMC will proactively inject a virtual
+interrupt into the SP's context following the secure interrupt signaling mechanisms.
+
+This policy is configured through `sri-interrupts-policy` field. See the
+FF-A manifest bindings documentation `[6]`_, for more information.
 
 Secure interrupt completion mechanisms
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2020,11 +2077,34 @@ by SPMC behind the scenes, though this is completely oblivious to the SP.
 This ensures that any EL1 physical timer deadline set by a normal world endpoint
 is not overriden by either SPs or SPMC.
 
-Note: As per Arm ARM, assuming no support for FEAT_ECV, S-EL1 has direct access
-to EL1 virtual timer registers but S-EL0 accesses are trapped to higher ELs.
-Consequently, any attempt by an S-EL0 partition to access EL1 virtual timer
-registers leads to a crash while such an attempt by S-EL1 partition effectively
-has no impact on its execution context.
+.. note::
+
+   As per Arm ARM, assuming no support for FEAT_ECV, S-EL1 has direct access
+   to EL1 virtual timer registers but S-EL0 accesses are trapped to higher ELs.
+   Consequently, any attempt by an S-EL0 partition to access EL1 virtual timer
+   registers leads to a crash while such an attempt by S-EL1 partition effectively
+   has no impact on its execution context.
+
+Partition Lifecycle support
+---------------------------
+Partition lifecycle describes the various states a vCPU of a partition goes
+through from when it is created till it is destroyed or restarted. Any state
+transition of a vCPU is explicitly managed by SPMC as per the rules described
+in Chapter 7 of the FF-A v1.3 ALP2 spec.
+
+It is important to note that the state of a SP's vCPU is maintained by SPMC
+but is invisible to any other entity outside of SPMC.
+
+SPMC uses partition lifecycle to enable the use case of fault handling
+when an SP encounters a fatal error during its execution. In addition to
+involuntary fatal errors, an SP can voluntarily abort its execution using the
+FFA_ABORT ABI.
+
+A v1.3 compliant SP declares support for partition lifecycle through its
+partition manifest. The FF-A spec allows SPs to optionally specify the action
+taken by SPMC if any vCPU encounters a fatal error or aborts execution
+voluntarily. Refer to the binding document `[6]`_ for the various abort
+actions supported by hafnium.
 
 References
 ==========

@@ -15,8 +15,11 @@
 #include "hf/ffa/interrupts.h"
 #include "hf/ffa/vm.h"
 #include "hf/ffa_internal.h"
+#include "hf/load.h"
 #include "hf/plat/interrupts.h"
 #include "hf/vm.h"
+
+#include "smc.h"
 
 bool ffa_cpu_cycles_run_forward(ffa_id_t vm_id, ffa_vcpu_index_t vcpu_idx,
 				struct ffa_value *ret)
@@ -169,8 +172,7 @@ static void ffa_cpu_cycles_exit_spmc_schedule_mode(
 	assert(current->call_chain.next_node == NULL);
 	CHECK(current->scheduling_mode == SPMC_MODE);
 
-	current->scheduling_mode = NONE;
-	current->rt_model = RTM_NONE;
+	vcpu_reset_mode(current_locked);
 }
 
 /**
@@ -183,7 +185,8 @@ static void ffa_cpu_cycles_exit_spmc_schedule_mode(
  * SPM then resumes the original SP that was initially pre-empted.
  */
 static struct ffa_value ffa_cpu_cycles_preempted_vcpu_resume(
-	struct vcpu_locked current_locked, struct vcpu **next)
+	struct vcpu_locked current_locked, struct vcpu **next,
+	enum vcpu_state to_state)
 {
 	struct ffa_value ffa_ret = (struct ffa_value){.func = FFA_MSG_WAIT_32};
 	struct vcpu *target_vcpu;
@@ -209,7 +212,7 @@ static struct ffa_value ffa_cpu_cycles_preempted_vcpu_resume(
 	ffa_cpu_cycles_exit_spmc_schedule_mode(current_locked);
 	assert(current->call_chain.prev_node == NULL);
 
-	current->state = VCPU_STATE_WAITING;
+	CHECK(vcpu_state_set(current_locked, to_state));
 
 	vcpu_set_running(target_locked, NULL);
 
@@ -227,10 +230,7 @@ static struct ffa_value ffa_cpu_cycles_preempted_vcpu_resume(
 static void ffa_msg_wait_complete(struct vcpu_locked current_locked,
 				  struct vcpu **next)
 {
-	struct vcpu *current = current_locked.vcpu;
-
-	current->scheduling_mode = NONE;
-	current->rt_model = RTM_NONE;
+	vcpu_reset_mode(current_locked);
 
 	/*
 	 * We no longer need to do a managed exit so clear the interrupt if
@@ -280,7 +280,8 @@ static bool ffa_cpu_cycles_msg_wait_intercept(struct vcpu_locked current_locked,
 	return ret;
 }
 
-static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next)
+static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next,
+			 enum vcpu_state to_state)
 {
 	struct vcpu *vcpu_next = NULL;
 	struct vcpu *current = current_locked.vcpu;
@@ -291,8 +292,7 @@ static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next)
 		return false;
 	}
 
-	if (!atomic_load_explicit(&current->vm->aborting,
-				  memory_order_relaxed)) {
+	if (vm_read_state(current->vm) != VM_STATE_ABORTING) {
 		/* vCPU has just returned from successful initialization. */
 		dlog_verbose(
 			"Initialized execution context of VM: %#x on CPU: %zu, "
@@ -301,16 +301,15 @@ static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next)
 			current->vm->boot_order);
 	}
 
-	if (cpu_index(current_locked.vcpu->cpu) == PRIMARY_CPU_IDX) {
+	if (cpu_indx == PRIMARY_CPU_IDX) {
 		next_vm = vm_get_next_boot(current->vm);
 	} else {
 		/* SP boot chain on secondary CPU. */
 		next_vm = vm_get_next_boot_secondary_core(current->vm);
 	}
 
-	current->state = VCPU_STATE_WAITING;
-	current->rt_model = RTM_NONE;
-	current->scheduling_mode = NONE;
+	CHECK(vcpu_state_set(current_locked, to_state));
+	vcpu_reset_mode(current_locked);
 
 	/*
 	 * Pick next SP's vCPU to be booted. Once all SPs have booted
@@ -331,23 +330,22 @@ static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next)
 	 */
 	if (vcpu_next->rt_model == RTM_SP_INIT ||
 	    vcpu_next->state == VCPU_STATE_OFF) {
-		vcpu_next->rt_model = RTM_SP_INIT;
-		arch_regs_reset(vcpu_next);
-		vcpu_next->cpu = current->cpu;
-		vcpu_next->state = VCPU_STATE_RUNNING;
-		vcpu_next->regs_available = false;
-		vcpu_set_phys_core_idx(vcpu_next);
-		arch_regs_set_pc_arg(&vcpu_next->regs,
-				     vcpu_next->vm->secondary_ep, 0ULL);
+		struct vcpu_locked vcpu_next_locked;
+		struct vm_locked vm_locked;
 
-		if (cpu_index(current_locked.vcpu->cpu) == PRIMARY_CPU_IDX) {
-			/*
-			 * Boot information is passed by the SPMC to the SP's
-			 * execution context only on the primary CPU.
-			 */
-			vcpu_set_boot_info_gp_reg(vcpu_next);
+		vm_locked = vm_lock(next_vm);
+		vcpu_next_locked = vcpu_lock(vcpu_next);
+
+		if (cpu_indx == PRIMARY_CPU_IDX &&
+		    vcpu_next->state == VCPU_STATE_CREATED) {
+			vm_set_state(vm_locked, VM_STATE_RUNNING);
 		}
 
+		vm_unlock(&vm_locked);
+
+		vcpu_bootstrap(vcpu_next_locked, current->cpu, true);
+
+		vcpu_unlock(&vcpu_next_locked);
 		*next = vcpu_next;
 
 		return true;
@@ -355,6 +353,43 @@ static bool sp_boot_next(struct vcpu_locked current_locked, struct vcpu **next)
 out:
 	dlog_notice("Finished bootstrapping all SPs on CPU%lx\n", cpu_indx);
 	return false;
+}
+
+/**
+ * SPMC could have restarted the current vCPU if it had aborted earlier due to
+ * a fatal error. This current vCPU could have been a part of a call chain.
+ * SPMC resumes the halted vcpu now.
+ */
+static void resume_halted_vcpu_upon_restart(struct vcpu_locked current_locked,
+					    struct vcpu **next)
+{
+	struct vcpu *current = current_locked.vcpu;
+	struct vcpu *target_vcpu;
+	struct vcpu_locked target_locked;
+	struct two_vcpu_locked vcpus_locked;
+
+	CHECK(current->halted_vcpu != NULL);
+
+	target_vcpu = current->halted_vcpu;
+	vcpu_unlock(&current_locked);
+
+	/* Lock both vCPUs at once to avoid deadlock. */
+	vcpus_locked = vcpu_lock_both(current, target_vcpu);
+	current_locked = vcpus_locked.vcpu1;
+	target_locked = vcpus_locked.vcpu2;
+
+	/* Reset the relevant fields for current vCPU. */
+	current->halted_vcpu = NULL;
+	vcpu_reset_mode(current_locked);
+
+	/* The current vCPU now moves to WAITING state. */
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_WAITING));
+
+	vcpu_set_running(target_locked, NULL);
+	vcpu_unlock(&target_locked);
+
+	/* The pre-empted vCPU should be run. */
+	*next = target_vcpu;
 }
 
 /**
@@ -371,7 +406,12 @@ struct ffa_value ffa_cpu_cycles_msg_wait_prepare(
 
 	switch (current->rt_model) {
 	case RTM_SP_INIT:
-		if (!sp_boot_next(current_locked, next)) {
+		if (current_locked.vcpu->halted_vcpu != NULL) {
+			resume_halted_vcpu_upon_restart(current_locked, next);
+			dlog_info("Successfully restarted vCPU of SP: %#x\n",
+				  current->vm->id);
+		} else if (!sp_boot_next(current_locked, next,
+					 VCPU_STATE_WAITING)) {
 			ffa_msg_wait_complete(current_locked, next);
 
 			ffa_cpu_cycles_msg_wait_intercept(current_locked, next,
@@ -383,7 +423,8 @@ struct ffa_value ffa_cpu_cycles_msg_wait_prepare(
 		 * Either resume the preempted SP or complete the FFA_MSG_WAIT.
 		 */
 		assert(current->preempted_vcpu != NULL);
-		ffa_cpu_cycles_preempted_vcpu_resume(current_locked, next);
+		ffa_cpu_cycles_preempted_vcpu_resume(current_locked, next,
+						     VCPU_STATE_WAITING);
 
 		if (!ffa_cpu_cycles_msg_wait_intercept(current_locked, next,
 						       &ret)) {
@@ -488,6 +529,8 @@ struct ffa_value ffa_cpu_cycles_yield_prepare(struct vcpu_locked current_locked,
 			*next = api_switch_to_other_world(current_locked, ret,
 							  VCPU_STATE_BLOCKED);
 		} else {
+			struct two_vcpu_locked vcpus_locked;
+
 			/*
 			 * Relinquish cycles to the SP that sent direct request
 			 * message to the current SP.
@@ -495,6 +538,14 @@ struct ffa_value ffa_cpu_cycles_yield_prepare(struct vcpu_locked current_locked,
 			*next = api_switch_to_vm(
 				current_locked, ret, VCPU_STATE_BLOCKED,
 				current->direct_request_origin.vm_id);
+
+			vcpu_unlock(&current_locked);
+
+			/* Lock both vCPUs at once to avoid deadlock. */
+			vcpus_locked = vcpu_lock_both(current, *next);
+
+			vcpu_state_set(vcpus_locked.vcpu2, VCPU_STATE_RUNNING);
+			vcpu_unlock(&vcpus_locked.vcpu2);
 		}
 		break;
 	case RTM_SEC_INTERRUPT: {
@@ -543,7 +594,7 @@ static bool ffa_cpu_cycles_check_rtm_ffa_run(struct vcpu_locked current_locked,
 	case FFA_MSG_SEND_DIRECT_REQ_64:
 	case FFA_MSG_SEND_DIRECT_REQ_32:
 	case FFA_MSG_SEND_DIRECT_REQ2_64:
-		/* Fall through. */
+		[[fallthrough]];
 	case FFA_RUN_32: {
 		/* Rules 1,2 section 7.2 EAC0 spec. */
 		if (ffa_direct_msg_precedes_in_call_chain(current_locked,
@@ -560,6 +611,11 @@ static bool ffa_cpu_cycles_check_rtm_ffa_run(struct vcpu_locked current_locked,
 	case FFA_YIELD_32:
 		/* Rule 5 section 7.2 EAC0 spec. */
 		*next_state = VCPU_STATE_BLOCKED;
+		return true;
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		/* Rule I0072 in section 7.2.4 of FF-A v1.3 ALP2 spec. */
+		*next_state = VCPU_STATE_ABORTED;
 		return true;
 	case FFA_MSG_SEND_DIRECT_RESP_64:
 	case FFA_MSG_SEND_DIRECT_RESP_32:
@@ -604,7 +660,7 @@ static bool ffa_cpu_cycles_check_rtm_ffa_dir_req(
 	case FFA_MSG_SEND_DIRECT_REQ_64:
 	case FFA_MSG_SEND_DIRECT_REQ_32:
 	case FFA_MSG_SEND_DIRECT_REQ2_64:
-		/* Fall through. */
+		[[fallthrough]];
 	case FFA_RUN_32: {
 		/* Rules 1,2. */
 		if (ffa_direct_msg_precedes_in_call_chain(current_locked,
@@ -616,8 +672,8 @@ static bool ffa_cpu_cycles_check_rtm_ffa_dir_req(
 		return true;
 	}
 	case FFA_MSG_SEND_DIRECT_RESP_64:
-	case FFA_MSG_SEND_DIRECT_RESP_32: {
-	case FFA_MSG_SEND_DIRECT_RESP2_64:
+	case FFA_MSG_SEND_DIRECT_RESP_32:
+	case FFA_MSG_SEND_DIRECT_RESP2_64: {
 		/* Rule 3. */
 		if (current_locked.vcpu->direct_request_origin.vm_id ==
 		    receiver_vm_id) {
@@ -630,6 +686,11 @@ static bool ffa_cpu_cycles_check_rtm_ffa_dir_req(
 	case FFA_YIELD_32:
 		/* Rule 3, section 8.3 of FF-A v1.2 spec. */
 		*next_state = VCPU_STATE_BLOCKED;
+		return true;
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		/* Rule I0072 in section 7.2.4 of FF-A v1.3 ALP2 spec. */
+		*next_state = VCPU_STATE_ABORTED;
 		return true;
 	case FFA_MSG_WAIT_32:
 		/* Rule 4. Fall through. */
@@ -676,6 +737,11 @@ static bool ffa_cpu_cycles_check_rtm_sec_interrupt(
 		/* Rule 3, section 8.4 of FF-A v1.2 spec. */
 		*next_state = VCPU_STATE_BLOCKED;
 		return true;
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		/* Rule I0072 in section 7.2.4 of FF-A v1.3 ALP2 spec. */
+		*next_state = VCPU_STATE_ABORTED;
+		return true;
 	case FFA_MSG_SEND_DIRECT_RESP_64:
 	case FFA_MSG_SEND_DIRECT_RESP_32:
 	case FFA_MSG_SEND_DIRECT_RESP2_64:
@@ -690,7 +756,8 @@ static bool ffa_cpu_cycles_check_rtm_sec_interrupt(
  * Validates the Runtime model for SP initialization. Refer to section
  * 8.3 of the FF-A v1.2 ALP0 spec.
  */
-static bool ffa_cpu_cycles_check_rtm_sp_init(struct vcpu_locked locked_vcpu,
+static bool ffa_cpu_cycles_check_rtm_sp_init(struct vcpu_locked current_locked,
+					     struct vcpu_locked locked_vcpu,
 					     uint32_t func,
 					     enum vcpu_state *next_state)
 {
@@ -710,10 +777,21 @@ static bool ffa_cpu_cycles_check_rtm_sp_init(struct vcpu_locked locked_vcpu,
 		return false;
 	}
 	case FFA_MSG_WAIT_32:
-		/* Rule 2. Fall through. */
-	case FFA_ERROR_32:
-		/* Rule 3. */
+		/* Rule 2. */
 		*next_state = VCPU_STATE_WAITING;
+		return true;
+	case FFA_ERROR_32:
+		/* Refer rule I0096 in FF-A v1.3 ALP2 spec.  */
+		if (current_locked.vcpu->vm->ffa_version > FFA_VERSION_1_2) {
+			return false;
+		}
+
+		*next_state = VCPU_STATE_WAITING;
+		return true;
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		/* Rule I0072 in section 7.2.4 of FF-A v1.3 ALP2 spec. */
+		*next_state = VCPU_STATE_ABORTED;
 		return true;
 	case FFA_YIELD_32:
 		/* Rule 4. Fall through. */
@@ -765,8 +843,8 @@ bool ffa_cpu_cycles_check_runtime_state_transition(
 			current_locked, locked_vcpu, func, next_state);
 		break;
 	case RTM_SP_INIT:
-		allowed = ffa_cpu_cycles_check_rtm_sp_init(locked_vcpu, func,
-							   next_state);
+		allowed = ffa_cpu_cycles_check_rtm_sp_init(
+			current_locked, locked_vcpu, func, next_state);
 		break;
 	default:
 		dlog_error(
@@ -792,7 +870,8 @@ bool ffa_cpu_cycles_check_runtime_state_transition(
  */
 struct ffa_value ffa_cpu_cycles_error_32(struct vcpu *current,
 					 struct vcpu **next,
-					 enum ffa_error error_code)
+					 enum ffa_error error_code,
+					 struct mpool *ppool)
 {
 	struct vcpu_locked current_locked;
 	struct vm_locked vm_locked;
@@ -807,12 +886,10 @@ struct ffa_value ffa_cpu_cycles_error_32(struct vcpu *current,
 		dlog_error("Aborting SP %#x from vCPU %u\n", current->vm->id,
 			   vcpu_index(current));
 
-		atomic_store_explicit(&current->vm->aborting, true,
-				      memory_order_relaxed);
+		CHECK(vm_set_state(vm_locked, VM_STATE_ABORTING));
+		ffa_vm_free_resources(vm_locked, ppool);
 
-		ffa_vm_free_resources(vm_locked);
-
-		if (sp_boot_next(current_locked, next)) {
+		if (sp_boot_next(current_locked, next, VCPU_STATE_WAITING)) {
 			goto out;
 		}
 
@@ -833,4 +910,200 @@ out:
 	vcpu_unlock(&current_locked);
 	vm_unlock(&vm_locked);
 	return ret;
+}
+
+/*
+ * Perform appropriate operations based on the abort action specified by
+ * partition.
+ */
+static struct ffa_value abort_action_process(struct vcpu_locked current_locked,
+					     struct vcpu **next,
+					     enum vcpu_state to_state)
+{
+	struct ffa_value ret_args = (struct ffa_value){.func = FFA_SUCCESS_32};
+	struct vcpu *current = current_locked.vcpu;
+	struct ffa_value to_ret = ffa_error(FFA_ABORTED);
+
+	assert(to_state == VCPU_STATE_NULL || to_state == VCPU_STATE_STOPPED ||
+	       to_state == VCPU_STATE_ABORTED);
+
+	switch (current->rt_model) {
+	case RTM_FFA_DIR_REQ:
+		/*
+		 * Three possible scenarios here:
+		 * Scenario A: A normal world VM sent a direct request message
+		 * to SPx.
+		 * Scenario B: A secure world SP extended a normal world call
+		 * chain by sending a direct request message to SPx.
+		 * Scenario C: A secure interrupt, whose target is SPy,
+		 * preempted a VM/SP. SPy, while handling the secure virtual
+		 * interrupt, sent a direct request to SPx.
+		 *
+		 * Eventually, the vCPU of SPx (i.e. current) aborted while
+		 * handling the direct request message.
+		 */
+		struct vcpu_locked next_locked = (struct vcpu_locked){
+			.vcpu = NULL,
+		};
+		assert(current->direct_request_origin.vm_id !=
+		       HF_INVALID_VM_ID);
+
+		api_direct_resp_unwind_call_chain_resume_target(
+			&current_locked, next, &next_locked, to_ret, to_state);
+
+		vcpu_unlock(&next_locked);
+		break;
+	case RTM_SEC_INTERRUPT:
+		/*
+		 * Two possible scenarios here:
+		 * Scenario A: A secure interrupt, whose target is SPx,
+		 * preempted a normal world VM.
+		 * Scenario B: A secure interrupt, whose target is SPx,
+		 * preempted a secure world SP.
+		 *
+		 * Eventually, the vCPU of SPx (i.e., current) aborted while
+		 * handling the secure virtual interrupt.
+		 */
+		assert(current->call_chain.prev_node == NULL);
+		assert(current->preempted_vcpu != NULL);
+
+		ffa_cpu_cycles_preempted_vcpu_resume(current_locked, next,
+						     to_state);
+		break;
+	case RTM_SP_INIT:
+		if (!sp_boot_next(current_locked, next, to_state)) {
+			/*
+			 * Relinquish control back to the NWd. Return
+			 * FFA_MSG_WAIT_32 to indicate to SPMD that SPMC
+			 * has successfully finished initialization.
+			 */
+			*next = api_switch_to_other_world(
+				current_locked,
+				(struct ffa_value){.func = FFA_MSG_WAIT_32},
+				to_state);
+		}
+		break;
+	default:
+		CHECK(current->rt_model == RTM_FFA_RUN);
+		*next = api_switch_to_primary(current_locked, to_ret, to_state);
+	}
+
+	vcpu_reset_mode(current_locked);
+
+	/*
+	 * Before yielding CPU cycles, allow the interrupts(if they were
+	 * masked earlier).
+	 */
+	if (*next != NULL) {
+		ffa_interrupts_unmask(current);
+	}
+
+	return ret_args;
+}
+
+struct ffa_value ffa_cpu_cycles_abort(struct vcpu_locked *current_locked,
+				      struct vcpu **next)
+{
+	enum abort_action abort_action;
+
+	/*
+	 * Disable the current vCPU's arch timer and remove its corresponding
+	 * entry from timer list of current CPU.
+	 * The current vCPU does not have IPI list entry since it belongs to a
+	 * UP SP.
+	 */
+	current_locked->vcpu->regs.arch_timer.ctl = 0U;
+	timer_vcpu_manage(current_locked->vcpu);
+
+	abort_action = current_locked->vcpu->vm->abort_action;
+
+	switch (abort_action) {
+	case ACTION_PROPAGATE:
+		dlog_error(
+			"Propagating fatal error to SPMD through FFA_ABORT\n");
+
+		smc_ffa_call((struct ffa_value){.func = FFA_ABORT_32});
+
+		/*
+		 * The above FFA_ABORT invocation to SPMD is not expected to
+		 * return.
+		 */
+		panic("Not expected to return from FFA_ABORT to SPMD\n");
+
+		/* Not reachable. Return dummy status. */
+		return (struct ffa_value){.func = FFA_ERROR_32};
+	case ACTION_STOP:
+		return abort_action_process(*current_locked, next,
+					    VCPU_STATE_STOPPED);
+	case ACTION_DESTROY:
+		return abort_action_process(*current_locked, next,
+					    VCPU_STATE_NULL);
+	case ACTION_IMP_DEF:
+		/*
+		 * Implementation defined action allowed by spec.
+		 * Legacy partition: Destroy it or keep in aborted state?
+		 * Partition with lifecycle support: STOP it.
+		 */
+		if (current_locked->vcpu->vm->lifecycle_support) {
+			return abort_action_process(*current_locked, next,
+						    VCPU_STATE_STOPPED);
+		}
+		return abort_action_process(*current_locked, next,
+					    VCPU_STATE_ABORTED);
+	case ACTION_RESTART: {
+		struct vcpu *halted_vcpu;
+		struct ffa_value ret;
+		struct vcpu *current = current_locked->vcpu;
+		struct cpu *cpu = current->cpu;
+		struct vm *vm = current->vm;
+		struct vm_locked vm_locked;
+
+		ret = abort_action_process(*current_locked, &halted_vcpu,
+					   VCPU_STATE_STOPPED);
+
+		/* This vCPU is going to be sanitized.*/
+		vcpu_unlock(current_locked);
+
+		/*
+		 * Re-initialize the current vCPU's partition i.e., move it from
+		 * STOPPED state to CREATED state by re-allocating resources.
+		 */
+		CHECK(load_reinit_partition(vm, api_get_ppool()));
+
+		vm_locked = vm_lock(vm);
+		assert(vm_read_state(vm) == VM_STATE_CREATED);
+		vm_set_state(vm_locked, VM_STATE_RUNNING);
+		vm_unlock(&vm_locked);
+
+		/*
+		 * Obtain the current vCPU as it has been purged earlier during
+		 * partition reinitialization.
+		 */
+		current = vm_get_vcpu(vm, cpu_index(cpu));
+
+		/* Bootstrap the restarted vCPU as on cold boot. */
+		*current_locked = vcpu_lock(current);
+		vcpu_bootstrap(*current_locked, cpu,
+			       (cpu_index(cpu) == PRIMARY_CPU_IDX));
+
+		/*
+		 * SPMC restarts the current vCPU (i.e., STARTING state) and
+		 * records the halted vcpu to be resumed once the current vCPU
+		 * re-initializes itself.
+		 */
+		*next = current;
+
+		/*
+		 * Keep a record of halted vCPU which will be resumed by SPMC
+		 * once current vCPU successfully reinitializes.
+		 */
+		current->halted_vcpu = halted_vcpu;
+		dlog_info("Ready to restart vcpu of SP:%#x\n",
+			  current_locked->vcpu->vm->id);
+
+		return ret;
+	}
+	default:
+		panic("Unsupported abort action\n");
+	}
 }

@@ -8,14 +8,11 @@
 
 #pragma once
 
-#include <stdalign.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "hf/addr.h"
 #include "hf/mpool.h"
-#include "hf/static_assert.h"
 
 typedef uint32_t mm_mode_t;
 typedef uint64_t mm_attr_t;
@@ -98,6 +95,7 @@ enum mm_pte_type {
 #define MM_MODE_INVALID (1U << 4)
 #define MM_MODE_UNOWNED (1U << 5)
 #define MM_MODE_SHARED  (1U << 6)
+#define MM_MODE_NS      (1U << 7)
 
 /* Map page as non-global. */
 #define MM_MODE_NG (1U << 8)
@@ -163,6 +161,8 @@ bool mm_ptable_init(struct mm_ptable *ptable, mm_asid_t id, bool stage1,
 		    struct mpool *ppool);
 ptable_addr_t mm_ptable_addr_space_end(const struct mm_ptable *ptable);
 
+void mm_ptable_fini(const struct mm_ptable *ptable, struct mpool *ppool);
+
 bool mm_vm_init(struct mm_ptable *ptable, mm_asid_t id, struct mpool *ppool);
 void mm_vm_fini(const struct mm_ptable *ptable, struct mpool *ppool);
 
@@ -194,6 +194,14 @@ bool mm_get_mode(const struct mm_ptable *ptable, vaddr_t begin, vaddr_t end,
 
 bool mm_get_mode_partial(const struct mm_ptable *ptable, vaddr_t begin,
 			 vaddr_t end, mm_mode_t *mode, vaddr_t *end_ret);
+
+bool mm_vm_get_range_by_mode(const struct mm_ptable *ptable, ipaddr_t *begin,
+			     ipaddr_t *end, mm_mode_t mode,
+			     ipaddr_t *start_addr, mm_mode_t *ptable_mode);
+
+bool mm_get_range_by_mode(const struct mm_ptable *ptable, vaddr_t *begin,
+			  vaddr_t *end, mm_mode_t mode, vaddr_t *start_addr,
+			  mm_mode_t *ptable_mode);
 
 struct mm_stage1_locked mm_lock_ptable_unsafe(struct mm_ptable *ptable);
 struct mm_stage1_locked mm_lock_stage1(void);

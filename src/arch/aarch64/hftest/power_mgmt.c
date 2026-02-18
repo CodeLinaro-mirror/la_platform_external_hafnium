@@ -8,8 +8,6 @@
 
 #include "hf/arch/vm/power_mgmt.h"
 
-#include "hf/static_assert.h"
-
 #include "vmapi/hf/call.h"
 
 #include "psci.h"
@@ -40,7 +38,7 @@ bool arch_cpu_start(uintptr_t id, struct arch_cpu_start_state *state)
 /**
  * Stops the current CPU.
  */
-noreturn void arch_cpu_stop(void)
+[[noreturn]] void arch_cpu_stop(void)
 {
 	smc32(PSCI_CPU_OFF, 0, 0, 0, 0, 0, 0, SMCCC_CALLER_HYPERVISOR);
 	for (;;) {
@@ -48,12 +46,15 @@ noreturn void arch_cpu_stop(void)
 	}
 }
 
-static_assert(POWER_STATUS_ON == PSCI_RETURN_ON,
+/* NOLINTBEGIN(readability-redundant-casting) */
+static_assert((uint32_t)POWER_STATUS_ON == (uint32_t)PSCI_RETURN_ON,
 	      "power_status enum values must match PSCI return values.");
-static_assert(POWER_STATUS_OFF == PSCI_RETURN_OFF,
+static_assert((uint32_t)POWER_STATUS_OFF == (uint32_t)PSCI_RETURN_OFF,
 	      "power_status enum values must match PSCI return values.");
-static_assert(POWER_STATUS_ON_PENDING == PSCI_RETURN_ON_PENDING,
+static_assert((uint32_t)POWER_STATUS_ON_PENDING ==
+		      (uint32_t)PSCI_RETURN_ON_PENDING,
 	      "power_status enum values must match PSCI return values.");
+/* NOLINTEND(readability-redundant-casting) */
 
 /**
  * Returns the power status of the given CPU.
@@ -76,7 +77,7 @@ enum power_status arch_cpu_status(cpu_id_t cpu_id)
 /**
  * Shuts down the system or exits emulation.
  */
-noreturn void arch_power_off(void)
+[[noreturn]] void arch_power_off(void)
 {
 	smc32(PSCI_SYSTEM_OFF, 0, 0, 0, 0, 0, 0, SMCCC_CALLER_HYPERVISOR);
 	for (;;) {
@@ -87,7 +88,7 @@ noreturn void arch_power_off(void)
 /**
  * Restarts the system.
  */
-noreturn void arch_reboot(void)
+[[noreturn]] void arch_reboot(void)
 {
 	smc32(PSCI_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, SMCCC_CALLER_HYPERVISOR);
 	for (;;) {
