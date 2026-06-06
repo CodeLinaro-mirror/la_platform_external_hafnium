@@ -34,7 +34,6 @@
 #include "hf/hf_ipi.h"
 #include "hf/mm.h"
 #include "hf/plat/interrupts.h"
-#include "hf/static_assert.h"
 #include "hf/std.h"
 #include "hf/timer_mgmt.h"
 #include "hf/vcpu.h"
@@ -88,6 +87,28 @@ static_assert(MAX_INFO_REGS_ENTRIES_PER_CALL == 5,
 	      "FF-A v1.1 supports no more than 5 entries"
 	      " per FFA_PARTITION_INFO_GET_REGS64 calls");
 
+/**
+ * The size related to the descriptor fragments array for
+ * ffa_ns_res_info_get. Determines how many pages of AMDs we are
+ * able to store/allocate before determining we are out of resources.
+ */
+#define FFA_NS_RES_INFO_GET_MAX_FRAGMENTS (10)
+
+struct ffa_ns_res_info_get_state {
+	/* The current index to allocate a new page. */
+	uint8_t alloc_index;
+	/* The size that has been sent to the caller. */
+	uint32_t written_size;
+	/* Fragment array which holds the response data. */
+	void *desc_fragments[FFA_NS_RES_INFO_GET_MAX_FRAGMENTS];
+	/* Spinlock for the call. */
+	struct spinlock lock_instance;
+};
+
+static struct ffa_ns_res_info_get_state ffa_ns_res_state = {
+	.lock_instance = SPINLOCK_INIT,
+};
+
 static struct mpool api_page_pool;
 
 /**
@@ -97,6 +118,11 @@ static struct mpool api_page_pool;
 void api_init(struct mpool *ppool)
 {
 	mpool_init_from(&api_page_pool, ppool);
+}
+
+struct mpool *api_get_ppool(void)
+{
+	return &api_page_pool;
 }
 
 /**
@@ -144,7 +170,7 @@ struct vcpu *api_switch_to_vm(struct vcpu_locked current_locked,
 	arch_regs_set_retval(&next->regs, to_ret);
 
 	/* Set the current vCPU state. */
-	current_locked.vcpu->state = vcpu_state;
+	CHECK(vcpu_state_set(current_locked, vcpu_state));
 
 	return next;
 }
@@ -351,37 +377,29 @@ struct vcpu *api_wake_up(struct vcpu *current, struct vcpu *target_vcpu)
 }
 
 /**
- * Aborts the vCPU and triggers its VM to abort fully.
+ * An execution context of a partition invokes FFA_ABORT ABI upon encountering
+ * a fatal error and enters ABORTED state. SPMC then takes necessary steps
+ * based on the abort action specified by the partition through its manifest.
  */
-struct vcpu *api_abort(struct vcpu *current)
+struct ffa_value api_ffa_abort(struct vcpu *current, struct vcpu **next,
+			       struct ffa_value *args)
 {
-	struct ffa_value ret = ffa_error(FFA_ABORTED);
-	struct vcpu_locked current_locked;
-	struct vcpu *next;
-	struct vm_locked vm_locked;
+	assert(args != NULL);
 
-	dlog_notice("Aborting VM %#x vCPU %u\n", current->vm->id,
-		    vcpu_index(current));
-
-	if (vm_is_primary(current->vm)) {
-		/* TODO: what to do when the primary aborts? */
-		for (;;) {
-			/* Do nothing. */
-		}
+	if (ffa_is_vm_id(current->vm->id)) {
+		dlog_error("FFA_ABORT ABI not supported in NWd.\n");
+		return ffa_error(FFA_NOT_SUPPORTED);
 	}
 
-	atomic_store_explicit(&current->vm->aborting, true,
-			      memory_order_relaxed);
+	if (args->arg1 != 0U || args->arg3 != 0U || args->arg4 != 0U ||
+	    args->arg5 != 0U || args->arg6 != 0U || args->arg7 != 0U) {
+		dlog_error(
+			"Parameters passed through registers X1 and X3-X7 "
+			"must be zero\n");
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
 
-	vm_locked = vm_lock(current->vm);
-	ffa_vm_free_resources(vm_locked);
-	vm_unlock(&vm_locked);
-
-	current_locked = vcpu_lock(current);
-	next = api_switch_to_primary(current_locked, ret, VCPU_STATE_ABORTED);
-	vcpu_unlock(&current_locked);
-
-	return next;
+	return ffa_partition_abort(current, next);
 }
 
 /*
@@ -554,6 +572,10 @@ static bool api_ffa_fill_partitions_info_array(
 	for (ffa_vm_count_t vm_idx = 0; vm_idx < vm_get_count(); vm_idx++) {
 		struct vm *vm = vm_find_index(vm_idx);
 
+		if (!vm_is_discoverable(vm)) {
+			continue;
+		}
+
 		for (size_t uuid_idx = 0; uuid_idx < PARTITION_MAX_UUIDS;
 		     uuid_idx++) {
 			struct ffa_uuid uuid = vm->uuids[uuid_idx];
@@ -656,12 +678,8 @@ static bool api_ffa_partition_info_get_regs_forward(
 			 * NOT_SUPPORTED, that is not an error. If there are no
 			 * secure partitions the SPMC returns NOT_SUPPORTED.
 			 */
-			if ((ffa_func_id(ret) == FFA_ERROR_32) &&
-			    (ffa_error_code(ret) == FFA_NOT_SUPPORTED)) {
-				return true;
-			}
-
-			return false;
+			return (ffa_func_id(ret) == FFA_ERROR_32) &&
+			       (ffa_error_code(ret) == FFA_NOT_SUPPORTED);
 		}
 
 		if (!api_ffa_fill_partition_info_from_regs(
@@ -1115,14 +1133,16 @@ static struct ffa_value api_release_mailbox(struct vm_locked vm_locked)
  */
 bool api_extended_args_are_zero(struct ffa_value *args)
 {
-	if (args->extended_val.arg8 != 0U || args->extended_val.arg9 != 0U ||
-	    args->extended_val.arg10 != 0U || args->extended_val.arg11 != 0U ||
-	    args->extended_val.arg12 != 0U || args->extended_val.arg13 != 0U ||
-	    args->extended_val.arg14 != 0U || args->extended_val.arg15 != 0U ||
-	    args->extended_val.arg16 != 0U || args->extended_val.arg17 != 0U) {
-		return false;
-	}
-	return true;
+	return (args->extended_val.arg8 == 0U &&
+		args->extended_val.arg9 == 0U &&
+		args->extended_val.arg10 == 0U &&
+		args->extended_val.arg11 == 0U &&
+		args->extended_val.arg12 == 0U &&
+		args->extended_val.arg13 == 0U &&
+		args->extended_val.arg14 == 0U &&
+		args->extended_val.arg15 == 0U &&
+		args->extended_val.arg16 == 0U &&
+		args->extended_val.arg17 == 0U);
 }
 
 static void api_ffa_msg_wait_rx_release(struct vcpu *current)
@@ -1232,6 +1252,7 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 	const struct ffa_value ffa_run_abi =
 		(struct ffa_value){.func = FFA_RUN_32};
 	const struct ffa_value *ffa_run_ret = NULL;
+	enum vm_state target_vm_state;
 
 	/*
 	 * Check that the registers are available so that the vCPU can be run.
@@ -1246,6 +1267,7 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 
 	/* The VM needs to be locked to deliver mailbox messages. */
 	need_vm_lock = vcpu->state == VCPU_STATE_WAITING ||
+		       vcpu->state == VCPU_STATE_CREATED ||
 		       (!vcpu->vm->el0_partition &&
 			(vcpu->state == VCPU_STATE_BLOCKED_INTERRUPT ||
 			 vcpu->state == VCPU_STATE_BLOCKED ||
@@ -1262,6 +1284,41 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 		vcpu_next_locked = vcpus_locked.vcpu2;
 	}
 
+	target_vm_state = vm_read_state(vcpu->vm);
+
+	switch (target_vm_state) {
+	case VM_STATE_NULL:
+		*run_ret = ffa_error(FFA_INVALID_PARAMETERS);
+		ret = false;
+		goto out;
+	case VM_STATE_CREATED:
+		/*
+		 * An initial FFA_RUN is necessary for vCPUs of secondary VMs
+		 * to reach the message wait loop. Note that vCPU(s) of Secure
+		 * Partitions don't need it.
+		 */
+		if (ffa_is_vm_id(vcpu->vm->id)) {
+			break;
+		}
+		*run_ret = ffa_error(FFA_BUSY);
+		ret = false;
+		goto out;
+	case VM_STATE_ABORTING:
+		if (vcpu->state != VCPU_STATE_NULL &&
+		    vcpu->state != VCPU_STATE_STOPPED &&
+		    vcpu->state != VCPU_STATE_ABORTED) {
+			dlog_verbose("VM %#x was aborted, cannot run vCPU %u\n",
+				     vcpu->vm->id, vcpu_index(vcpu));
+			vcpu->state = VCPU_STATE_ABORTED;
+		}
+		[[fallthrough]];
+	case VM_STATE_RUNNING:
+		[[fallthrough]];
+	default:
+		/* Let the subsequent checks handle further conditions. */
+		break;
+	}
+
 	/*
 	 * If the vCPU is already running somewhere then we can't run it here
 	 * simultaneously. While it is actually running then the state should be
@@ -1273,7 +1330,8 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 	 * until this has finished, so count this state as still running for the
 	 * purposes of this check.
 	 */
-	if (vcpu->state == VCPU_STATE_RUNNING || !vcpu->regs_available) {
+	if (vcpu->state == VCPU_STATE_RUNNING ||
+	    vcpu->state == VCPU_STATE_STARTING || !vcpu->regs_available) {
 		/*
 		 * vCPU is running on another pCPU.
 		 *
@@ -1286,40 +1344,53 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 		goto out;
 	}
 
-	if (atomic_load_explicit(&vcpu->vm->aborting, memory_order_relaxed)) {
-		if (vcpu->state != VCPU_STATE_ABORTED) {
-			dlog_verbose("VM %#x was aborted, cannot run vCPU %u\n",
-				     vcpu->vm->id, vcpu_index(vcpu));
-			vcpu->state = VCPU_STATE_ABORTED;
+	switch (vcpu->state) {
+	case VCPU_STATE_ABORTED:
+		if (vcpu->vm->lifecycle_support) {
+			*run_ret = ffa_error(FFA_BUSY);
+		} else {
+			*run_ret = ffa_error(FFA_ABORTED);
 		}
-		*run_ret = ffa_error(FFA_ABORTED);
 		ret = false;
 		goto out;
-	}
-
-	switch (vcpu->state) {
+	case VCPU_STATE_NULL:
+		*run_ret = ffa_error(FFA_INVALID_PARAMETERS);
+		ret = false;
+		goto out;
+	case VCPU_STATE_STOPPED:
+	case VCPU_STATE_STARTING:
+		*run_ret = ffa_error(FFA_BUSY);
+		[[fallthrough]];
 	case VCPU_STATE_RUNNING:
 	case VCPU_STATE_OFF:
-	case VCPU_STATE_ABORTED:
+		ret = false;
+		goto out;
+
+	case VCPU_STATE_CREATED:
+		/*
+		 * An initial FFA_RUN is necessary for vCPUs of secondary VMs
+		 * to reach the message wait loop. Note that vCPU(s) of Secure
+		 * Partitions don't need it.
+		 */
+		if (ffa_is_vm_id(vcpu->vm->id)) {
+			size_t cpu_indx = cpu_index(current->cpu);
+
+			assert(vcpu->rt_model == RTM_SP_INIT);
+			vcpu->rt_model = RTM_NONE;
+
+			vcpu_was_init_state = true;
+			CHECK(vcpu_state_set(vcpu_next_locked,
+					     VCPU_STATE_STARTING));
+			if (cpu_indx == PRIMARY_CPU_IDX) {
+				vm_set_state(vm_locked, VM_STATE_RUNNING);
+			}
+			break;
+		}
+		*run_ret = ffa_error(FFA_BUSY);
 		ret = false;
 		goto out;
 
 	case VCPU_STATE_WAITING:
-		/*
-		 * An initial FFA_RUN is necessary for SP's secondary vCPUs to
-		 * reach the message wait loop.
-		 */
-		if (vcpu->rt_model == RTM_SP_INIT) {
-			/*
-			 * TODO: this should be removed, but omitting it makes
-			 * normal world arch gicv3 tests failing.
-			 */
-			vcpu->rt_model = RTM_NONE;
-
-			vcpu_was_init_state = true;
-			break;
-		}
-
 		assert(need_vm_lock == true);
 		if (!vm_locked.vm->el0_partition) {
 			ffa_interrupts_inject_notification_pending_interrupt(
@@ -1369,7 +1440,8 @@ static bool api_vcpu_prepare_run(struct vcpu_locked current_locked,
 		goto out;
 
 	case VCPU_STATE_BLOCKED:
-		/* A blocked vCPU is run unconditionally. Fall through. */
+		/* A blocked vCPU is run unconditionally. */
+		[[fallthrough]];
 	case VCPU_STATE_PREEMPTED:
 		/* Check NPI is to be injected here. */
 		if (need_vm_lock) {
@@ -1479,7 +1551,7 @@ struct ffa_value api_ffa_run(ffa_id_t vm_id, ffa_vcpu_index_t vcpu_idx,
 
 	assert(!vm_id_is_current_world(current->vm->id) ||
 	       next_state == VCPU_STATE_BLOCKED);
-	current->state = VCPU_STATE_BLOCKED;
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_BLOCKED));
 
 	/*
 	 * Set a placeholder return code to the scheduler. This will be
@@ -1816,6 +1888,8 @@ struct ffa_value api_ffa_rxtx_map(ipaddr_t send, ipaddr_t recv,
 	owner_vm_id = api_get_rxtx_description(current->vm, &send, &recv,
 					       &page_count);
 	if (owner_vm_id == HF_INVALID_VM_ID) {
+		dlog_error("Cannot map RX/TX for invalid VM ID %#x.\n",
+			   owner_vm_id);
 		return ffa_error(FFA_INVALID_PARAMETERS);
 	}
 
@@ -1845,6 +1919,16 @@ struct ffa_value api_ffa_rxtx_map(ipaddr_t send, ipaddr_t recv,
 	ffa_setup_rxtx_map_forward(owner_vm_locked);
 
 	ret = (struct ffa_value){.func = FFA_SUCCESS_32};
+
+	/*
+	 * If the caller is from the NWd, reset the state for
+	 * ffa_ns_res_info_get. This will free all current data, if
+	 * any, and cause an ABORT for any ongoing transactions.
+	 * This is because any current data is now considered stale.
+	 */
+	if (!ffa_is_vm_id(current->vm->id)) {
+		ffa_ns_res_info_get_state_reset();
+	}
 
 exit:
 	mpool_fini(&local_page_pool);
@@ -1912,51 +1996,50 @@ struct ffa_value api_ffa_rxtx_unmap(ffa_id_t allocator_id, struct vcpu *current)
 		goto out;
 	}
 
-	/* Currently a mailbox size of 1 page is assumed. */
-	send_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.send));
-	send_pa_end = pa_add(send_pa_begin, HF_MAILBOX_SIZE);
-	recv_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.recv));
-	recv_pa_end = pa_add(recv_pa_begin, HF_MAILBOX_SIZE);
+	vm_unmap_rxtx(vm_locked, &api_page_pool);
 
-	mm_stage1_locked = mm_lock_stage1();
+	if (!vm_id_is_current_world(owner_vm_id)) {
+		send_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.send));
+		send_pa_end = pa_add(send_pa_begin, HF_MAILBOX_SIZE);
+		recv_pa_begin = pa_from_va(va_from_ptr(vm->mailbox.recv));
+		recv_pa_end = pa_add(recv_pa_begin, HF_MAILBOX_SIZE);
 
-	/* Reset stage 2 mapping only for virtual FF-A instances. */
-	if (vm_id_is_current_world(owner_vm_id)) {
-		/*
-		 * Set the memory region of the buffers back to the default mode
-		 * for the VM. Since this memory region was already mapped for
-		 * the RXTX buffers we can safely remap them.
-		 */
-		CHECK(vm_identity_map(vm_locked, send_pa_begin, send_pa_end,
-				      MM_MODE_R | MM_MODE_W | MM_MODE_X,
-				      &api_page_pool, NULL));
+		mm_stage1_locked = mm_lock_stage1();
 
-		CHECK(vm_identity_map(vm_locked, recv_pa_begin, recv_pa_end,
-				      MM_MODE_R | MM_MODE_W | MM_MODE_X,
-				      &api_page_pool, NULL));
-	} else {
 		ret = arch_other_world_vm_configure_rxtx_unmap(
 			vm_locked, &api_page_pool, send_pa_begin, send_pa_end,
 			recv_pa_begin, recv_pa_end);
 		if (ret.func != FFA_SUCCESS_32) {
+			mm_unlock_stage1(&mm_stage1_locked);
 			goto out;
 		}
+
+		/* Unmap the buffers in the partition manager. */
+		CHECK(mm_unmap(mm_stage1_locked, send_pa_begin, send_pa_end,
+			       &api_page_pool));
+		CHECK(mm_unmap(mm_stage1_locked, recv_pa_begin, recv_pa_end,
+			       &api_page_pool));
+
+		vm->mailbox.send = NULL;
+		vm->mailbox.recv = NULL;
+
+		mm_unlock_stage1(&mm_stage1_locked);
 	}
 
-	/* Unmap the buffers in the partition manager. */
-	CHECK(mm_unmap(mm_stage1_locked, send_pa_begin, send_pa_end,
-		       &api_page_pool));
-	CHECK(mm_unmap(mm_stage1_locked, recv_pa_begin, recv_pa_end,
-		       &api_page_pool));
-
-	vm->mailbox.send = NULL;
-	vm->mailbox.recv = NULL;
-	ffa_vm_destroy(vm_locked);
+	ffa_vm_nwd_free(vm_locked);
 
 	/* Forward buffer unmapping to SPMC if coming from a VM. */
 	ffa_setup_rxtx_unmap_forward(vm_locked);
 
-	mm_unlock_stage1(&mm_stage1_locked);
+	/*
+	 * If the caller is from the NWd, reset the state for
+	 * ffa_ns_res_info_get. This will free all current data, if
+	 * any, and cause an ABORT for any ongoing transactions.
+	 * This is because any current data is now considered stale.
+	 */
+	if (!ffa_is_vm_id(current->vm->id)) {
+		ffa_ns_res_info_get_state_reset();
+	}
 
 out:
 	vm_unlock(&vm_locked);
@@ -2411,7 +2494,7 @@ struct ffa_value api_ffa_version(struct vcpu *current,
 	static_assert(sizeof(enum ffa_version) == 4,
 		      "enum ffa_version must be 4 bytes wide");
 
-	const struct ffa_value error = {.func = (uint32_t)FFA_NOT_SUPPORTED};
+	const struct ffa_value error = {.func = FFA_NOT_SUPPORTED};
 	struct vm_locked current_vm_locked;
 
 	uint16_t compiled_major = ffa_version_get_major(FFA_VERSION_COMPILED);
@@ -2459,7 +2542,7 @@ struct ffa_value api_ffa_version(struct vcpu *current,
 	current_vm_locked.vm->ffa_version = requested_version;
 	vm_unlock(&current_vm_locked);
 
-	return (struct ffa_value){.func = (uint32_t)FFA_VERSION_COMPILED};
+	return (struct ffa_value){.func = FFA_VERSION_COMPILED};
 }
 
 /**
@@ -2535,6 +2618,18 @@ static struct ffa_value ffa_features_function(uint32_t func,
 
 		return api_ffa_feature_success(0);
 
+	case FFA_NS_RES_INFO_GET:
+		if (FFA_VERSION_1_3 > FFA_VERSION_COMPILED) {
+			return ffa_error(FFA_NOT_SUPPORTED);
+		}
+
+		/* Only discoverable if caller is from NWd */
+		if (!ffa_is_vm_id(current->vm->id)) {
+			return ffa_error(FFA_NOT_SUPPORTED);
+		}
+
+		return api_ffa_feature_success(0);
+
 	/* These functions are only supported on S-EL0 partitions. */
 	case FFA_MEM_PERM_GET_32:
 	case FFA_MEM_PERM_SET_32:
@@ -2565,10 +2660,6 @@ static struct ffa_value ffa_features_function(uint32_t func,
 		}
 		return api_ffa_feature_success(0);
 
-	/*
-	 * This function is restricted to the secure virtual FF-A instance (i.e.
-	 * only report success to SPs).
-	 */
 	case FFA_YIELD_32:
 		if (!vm_id_is_current_world(current->vm->id)) {
 			dlog_verbose(
@@ -2624,6 +2715,21 @@ static struct ffa_value ffa_features_function(uint32_t func,
 			FFA_FEATURES_MEM_RETRIEVE_REQ_NS_SUPPORT |
 			FFA_FEATURES_MEM_RETRIEVE_REQ_HYPERVISOR_SUPPORT);
 	}
+
+	/*
+	 * This function is restricted to the secure virtual FF-A instance (i.e.
+	 * only report success to SPs).
+	 */
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		if (ffa_is_vm_id(current->vm->id)) {
+			dlog_verbose(
+				"FFA_FEATURES: %s is only supported at secure "
+				"virtual FF-A instance\n",
+				ffa_func_name(FFA_YIELD_32));
+			return ffa_error(FFA_NOT_SUPPORTED);
+		}
+		return api_ffa_feature_success(0);
 
 	default:
 		return ffa_error(FFA_NOT_SUPPORTED);
@@ -2693,6 +2799,28 @@ static struct ffa_value ffa_features_feature(enum ffa_feature_id feature,
 		}
 		return api_ffa_feature_success(HF_SCHEDULE_RECEIVER_INTID);
 
+	case FFA_FEATURE_NOTIFICATION: {
+		/*
+		 * FF-A v1.3 Notification Features (Feature ID 0x4)
+		 *
+		 * Per-vCPU notifications are optional.
+		 *
+		 * Return value encoding (w2):
+		 * Bit[0]   = 1 (per-vCPU NOT supported for VMs)
+		 * Bit[1]   = 1 (per-vCPU NOT supported for SPs)
+		 * Bits[10:2], Bits[19:11] = 0 (MBZ at NS physical instance)
+		 * Bits[31:20] = 0 (MBZ)
+		 */
+		uint32_t notification_feature_flags = 0;
+
+		if (FFA_VERSION_1_3 > FFA_VERSION_COMPILED) {
+			return ffa_error(FFA_NOT_SUPPORTED);
+		}
+
+		notification_feature_flags |= FFA_NOTIFY_FEAT_NO_PER_VCPU_VM;
+		notification_feature_flags |= FFA_NOTIFY_FEAT_NO_PER_VCPU_SP;
+		return api_ffa_feature_success(notification_feature_flags);
+	}
 	/* Platform specific feature support. */
 	default:
 		return ffa_error(FFA_NOT_SUPPORTED);
@@ -2920,6 +3048,33 @@ struct ffa_value api_ffa_msg_send_direct_req(struct ffa_value args,
 	current_locked = vcpus_locked.vcpu1;
 	receiver_vcpu_locked = vcpus_locked.vcpu2;
 
+	switch (vm_read_state(receiver_vm)) {
+	case VM_STATE_NULL:
+		ret = ffa_error(FFA_INVALID_PARAMETERS);
+		goto out;
+	case VM_STATE_CREATED:
+		ret = ffa_error(FFA_BUSY);
+		goto out;
+	case VM_STATE_ABORTING:
+		if (receiver_vcpu->state != VCPU_STATE_NULL &&
+		    receiver_vcpu->state != VCPU_STATE_ABORTED &&
+		    receiver_vcpu->state != VCPU_STATE_STOPPED) {
+			dlog_verbose(
+				"Receiver VM %#x aborted, cannot run vCPU %u\n",
+				receiver_vcpu->vm->id,
+				vcpu_index(receiver_vcpu));
+			CHECK(vcpu_state_set(receiver_vcpu_locked,
+					     VCPU_STATE_ABORTED));
+		}
+		/* Let the subsequent checks handle further conditions. */
+		break;
+	case VM_STATE_RUNNING:
+		[[fallthrough]];
+	default:
+		/* Let the subsequent checks handle further conditions. */
+		break;
+	}
+
 	/*
 	 * If destination vCPU is executing or already received an
 	 * FFA_MSG_SEND_DIRECT_REQ then return to caller hinting recipient is
@@ -2942,28 +3097,27 @@ struct ffa_value api_ffa_msg_send_direct_req(struct ffa_value args,
 		goto out;
 	}
 
-	if (atomic_load_explicit(&receiver_vcpu->vm->aborting,
-				 memory_order_relaxed)) {
-		if (receiver_vcpu->state != VCPU_STATE_ABORTED) {
-			dlog_verbose(
-				"Receiver VM %#x aborted, cannot run vCPU %u\n",
-				receiver_vcpu->vm->id,
-				vcpu_index(receiver_vcpu));
-			receiver_vcpu->state = VCPU_STATE_ABORTED;
-		}
-
-		ret = ffa_error(FFA_ABORTED);
-		goto out;
-	}
-
 	switch (receiver_vcpu->state) {
+	case VCPU_STATE_ABORTED:
+		if (receiver_vcpu->vm->lifecycle_support) {
+			ret = ffa_error(FFA_BUSY);
+		} else {
+			ret = ffa_error(FFA_ABORTED);
+		}
+		goto out;
 	case VCPU_STATE_OFF:
 	case VCPU_STATE_RUNNING:
-	case VCPU_STATE_ABORTED:
+	case VCPU_STATE_STARTING:
+	case VCPU_STATE_CREATED:
 	case VCPU_STATE_BLOCKED_INTERRUPT:
 	case VCPU_STATE_BLOCKED:
 	case VCPU_STATE_PREEMPTED:
+	case VCPU_STATE_STOPPED:
+	case VCPU_STATE_STOPPING:
 		ret = ffa_error(FFA_BUSY);
+		goto out;
+	case VCPU_STATE_NULL:
+		ret = ffa_error(FFA_INVALID_PARAMETERS);
 		goto out;
 	case VCPU_STATE_WAITING:
 		/*
@@ -2985,7 +3139,7 @@ struct ffa_value api_ffa_msg_send_direct_req(struct ffa_value args,
 
 	assert(!vm_id_is_current_world(current->vm->id) ||
 	       next_state == VCPU_STATE_BLOCKED);
-	current->state = VCPU_STATE_BLOCKED;
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_BLOCKED));
 
 	ffa_direct_msg_wind_call_chain_ffa_direct_req(
 		current_locked, receiver_vcpu_locked, sender_vm_id);
@@ -3025,27 +3179,27 @@ void api_ffa_resume_direct_resp_target(struct vcpu_locked current_locked,
 				       struct vcpu **next,
 				       ffa_id_t receiver_vm_id,
 				       struct ffa_value to_ret,
-				       bool is_nwd_call_chain)
+				       bool is_nwd_call_chain,
+				       enum vcpu_state to_state)
 {
 	if (ffa_direct_msg_is_spmd_lp_id(receiver_vm_id) ||
 	    !vm_id_is_current_world(receiver_vm_id)) {
 		*next = api_switch_to_other_world(current_locked, to_ret,
-						  VCPU_STATE_WAITING);
+						  to_state);
 
 		/* End of NWd scheduled call chain. */
 		assert(!is_nwd_call_chain ||
 		       (current_locked.vcpu->call_chain.prev_node == NULL));
 	} else if (receiver_vm_id == HF_PRIMARY_VM_ID) {
-		*next = api_switch_to_primary(current_locked, to_ret,
-					      VCPU_STATE_WAITING);
+		*next = api_switch_to_primary(current_locked, to_ret, to_state);
 	} else if (vm_id_is_current_world(receiver_vm_id)) {
 		/*
 		 * It is expected the receiver_vm_id to be from an SP, otherwise
 		 * 'ffa_direct_msg_is_direct_response_valid' should have
 		 * made function return error before getting to this point.
 		 */
-		*next = api_switch_to_vm(current_locked, to_ret,
-					 VCPU_STATE_WAITING, receiver_vm_id);
+		*next = api_switch_to_vm(current_locked, to_ret, to_state,
+					 receiver_vm_id);
 	} else {
 		panic("Invalid direct message response invocation");
 	}
@@ -3125,6 +3279,52 @@ static bool api_ffa_msg_send_direct_resp_validate_ongoing_request(
 }
 
 /**
+ * Unwind a direct message call chain and resume the target vCPU when sending a
+ * direct response.
+ */
+void api_direct_resp_unwind_call_chain_resume_target(
+	struct vcpu_locked *current_locked, struct vcpu **next,
+	struct vcpu_locked *next_locked, struct ffa_value to_ret,
+	enum vcpu_state to_state)
+{
+	struct two_vcpu_locked vcpus_locked;
+	struct vcpu *current;
+
+	/* Ensure caller and callee vCPUs are valid */
+	assert(current_locked != NULL && next_locked != NULL && next != NULL);
+
+	current = current_locked->vcpu;
+	assert(current->direct_request_origin.vm_id != HF_INVALID_VM_ID);
+
+	api_ffa_resume_direct_resp_target(*current_locked, next,
+					  current->direct_request_origin.vm_id,
+					  to_ret, false, to_state);
+
+	/* Clear direct request origin vm_id and request type for the caller. */
+	current->direct_request_origin.is_ffa_req2 = false;
+	current->direct_request_origin.vm_id = HF_INVALID_VM_ID;
+
+	/*
+	 * Unlock current vCPU to allow it to be locked together with next
+	 * vcpu.
+	 */
+	vcpu_unlock(current_locked);
+
+	/* Lock both vCPUs at once to avoid deadlock. */
+	vcpus_locked = vcpu_lock_both(current, *next);
+	*current_locked = vcpus_locked.vcpu1;
+	*next_locked = vcpus_locked.vcpu2;
+
+	/* Inject timer interrupt if timer has expired. */
+	api_inject_arch_timer_interrupt(*next_locked);
+	ffa_direct_msg_unwind_call_chain_ffa_direct_resp(*current_locked,
+							 *next_locked);
+
+	/* Schedule the receiver's vCPU now. */
+	CHECK(vcpu_state_set(*next_locked, VCPU_STATE_RUNNING));
+}
+
+/**
  * Send an FF-A direct message response.
  * This handler covers both FFA_MSG_SEND_DIRECT_RESP_32/64
  * and FFA_MSG_SEND_DIRECT_RESP2_64 (introduced in FF-A v1.2) with
@@ -3149,7 +3349,6 @@ struct ffa_value api_ffa_msg_send_direct_resp(struct ffa_value args,
 	/* Prepare return interrupt if caller goes back to waiting state. */
 	struct ffa_value ret = (struct ffa_value){.func = FFA_INTERRUPT_32};
 	struct ffa_value to_ret = api_ffa_dir_msg_value(args);
-	struct two_vcpu_locked vcpus_locked;
 
 	if (!api_ffa_msg_send_direct_resp_validate_args(args, current)) {
 		return ffa_error(FFA_INVALID_PARAMETERS);
@@ -3198,28 +3397,9 @@ struct ffa_value api_ffa_msg_send_direct_resp(struct ffa_value args,
 					  HF_MANAGED_EXIT_INTID);
 	}
 
-	/* Clear direct request origin vm_id and request type for the caller. */
-	current->direct_request_origin.is_ffa_req2 = false;
-	current->direct_request_origin.vm_id = HF_INVALID_VM_ID;
-
-	api_ffa_resume_direct_resp_target(current_locked, next, receiver_vm_id,
-					  to_ret, false);
-
-	/*
-	 * Unlock current vCPU to allow it to be locked together with next
-	 * vcpu.
-	 */
-	vcpu_unlock(&current_locked);
-
-	/* Lock both vCPUs at once to avoid deadlock. */
-	vcpus_locked = vcpu_lock_both(current, *next);
-	current_locked = vcpus_locked.vcpu1;
-	next_locked = vcpus_locked.vcpu2;
-
-	/* Inject timer interrupt if timer has expired. */
-	api_inject_arch_timer_interrupt(next_locked);
-	ffa_direct_msg_unwind_call_chain_ffa_direct_resp(current_locked,
-							 next_locked);
+	api_direct_resp_unwind_call_chain_resume_target(&current_locked, next,
+							&next_locked, to_ret,
+							VCPU_STATE_WAITING);
 
 	/*
 	 * Check if there is a pending interrupt, and if the partition
@@ -3248,7 +3428,7 @@ static bool api_memory_region_check_flags(
 		    0U) {
 			return false;
 		}
-		/* Intentional fall-through */
+		[[fallthrough]];
 	case FFA_MEM_LEND_64:
 	case FFA_MEM_LEND_32:
 	case FFA_MEM_DONATE_64:
@@ -4200,8 +4380,15 @@ struct ffa_value api_ffa_notification_update_bindings(
 	const ffa_id_t id_to_update = is_bind ? sender_vm_id : HF_INVALID_VM_ID;
 	const ffa_id_t id_to_validate =
 		is_bind ? HF_INVALID_VM_ID : sender_vm_id;
-	const uint32_t flags_mbz =
-		is_bind ? ~FFA_NOTIFICATIONS_FLAG_PER_VCPU : ~0U;
+	const uint32_t flags_mbz = ~0U;
+
+	/**
+	 * Per-vCPU delivery unsupported: must reject requests using the flag.
+	 */
+	if (is_per_vcpu) {
+		dlog_verbose("%s: per-vCPU flag not supported.\n", __func__);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
 
 	if ((flags_mbz & flags) != 0U) {
 		return ffa_error(FFA_INVALID_PARAMETERS);
@@ -4285,9 +4472,9 @@ struct ffa_value api_ffa_notification_update_bindings(
 		goto out;
 	}
 
-	vm_notifications_update_bindings(
-		receiver_locked, ffa_is_vm_id(sender_vm_id), id_to_update,
-		notifications, is_per_vcpu && is_bind);
+	vm_notifications_update_bindings(receiver_locked,
+					 ffa_is_vm_id(sender_vm_id),
+					 id_to_update, notifications);
 
 out:
 	vm_unlock(&receiver_locked);
@@ -4310,6 +4497,14 @@ struct ffa_value api_ffa_notification_set(
 		~(FFA_NOTIFICATIONS_FLAG_PER_VCPU |
 		  FFA_NOTIFICATIONS_FLAG_DELAY_SRI | (0xFFFFU << 16));
 	const bool delay_sri = (FFA_NOTIFICATIONS_FLAG_DELAY_SRI & flags) != 0U;
+
+	if (is_per_vcpu) {
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	if (vcpu_id != 0U) {
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
 
 	if ((flags_mbz & flags) != 0U) {
 		dlog_verbose("%s: caller shouldn't set bits that MBZ.\n",
@@ -4370,27 +4565,13 @@ struct ffa_value api_ffa_notification_set(
 	}
 
 	/*
-	 * Check the if the notifications are bound as global if per-vCPU flag
-	 * is set, or if they are bound as per-vCPU and caller setting as
-	 * global. In either case, return FFA_INVALID_PARAMETERS.
-	 */
-	if (vm_notifications_validate_binding(
-		    receiver_locked, ffa_is_vm_id(sender_vm_id), sender_vm_id,
-		    notifications, !is_per_vcpu)) {
-		dlog_verbose("Notifications in %lx are %s\n", notifications,
-			     !is_per_vcpu ? "global" : "per-vCPU");
-		ret = ffa_error(FFA_INVALID_PARAMETERS);
-		goto out;
-	}
-
-	/*
 	 * If notifications are not bound to the sender, they wouldn't be
 	 * enabled either for the receiver.
 	 */
-	if (!vm_notifications_validate_binding(
-		    receiver_locked, ffa_is_vm_id(sender_vm_id), sender_vm_id,
-		    notifications, is_per_vcpu)) {
-		dlog_verbose("Notifications bindings not valid.\n");
+	if (!vm_notifications_validate_binding(receiver_locked,
+					       ffa_is_vm_id(sender_vm_id),
+					       sender_vm_id, notifications)) {
+		dlog_verbose("Notifications not bound to sender.\n");
 		ret = ffa_error(FFA_DENIED);
 		goto out;
 	}
@@ -4403,8 +4584,7 @@ struct ffa_value api_ffa_notification_set(
 
 	/* Set notifications pending. */
 	vm_notifications_partition_set_pending(
-		receiver_locked, ffa_is_vm_id(sender_vm_id), notifications,
-		vcpu_id, is_per_vcpu);
+		receiver_locked, ffa_is_vm_id(sender_vm_id), notifications);
 
 	dlog_verbose("Set the notifications: %lx.\n", notifications);
 
@@ -4505,7 +4685,7 @@ struct ffa_value api_ffa_notification_get(ffa_id_t receiver_vm_id,
 
 	if ((flags & FFA_NOTIFICATION_FLAG_BITMAP_VM) != 0U) {
 		vm_notifications = vm_notifications_partition_get_pending(
-			receiver_locked, true, vcpu_id);
+			receiver_locked, true);
 	}
 
 	if ((flags & FFA_NOTIFICATION_FLAG_BITMAP_HYP) != 0U ||
@@ -5054,4 +5234,501 @@ int64_t api_hf_interrupt_send_ipi(uint32_t target_vcpu_id, struct vcpu *current)
 	}
 
 	return 0;
+}
+
+/**
+ * Allocates, if required, and returns the next AMD to
+ * be populated with information for ffa_ns_res_info_get.
+ */
+static bool api_ffa_ns_res_info_get_acquire_amd(
+	struct ffa_address_map_desc **amd, uint32_t amd_count)
+{
+	/* Need to take into account the header. */
+	uint8_t current_index =
+		(amd_count + 1) / FFA_NS_RES_INFO_GET_MAX_AMDS_PER_PAGE;
+	uint8_t *alloc_index = &ffa_ns_res_state.alloc_index;
+
+	/* We can only hold a limited number of pages. */
+	if (current_index >= FFA_NS_RES_INFO_GET_MAX_FRAGMENTS) {
+		dlog_error("%s: Max number of fragments reached!\n", __func__);
+		return false;
+	}
+
+	/* Check if we have reached a new index. */
+	if (current_index != *alloc_index) {
+		*alloc_index = current_index;
+
+		/* Allocate a new page. */
+		ffa_ns_res_state.desc_fragments[*alloc_index] =
+			mpool_alloc(&api_page_pool);
+		if (ffa_ns_res_state.desc_fragments[*alloc_index] == NULL) {
+			dlog_error(
+				"%s: Failed to allocate AMD @ index: %d with "
+				"amd_count: %d\n",
+				__func__, *alloc_index, amd_count);
+			return false;
+		}
+	}
+
+	/* Acquire the AMD array based on the count. */
+	*amd = (struct ffa_address_map_desc *)
+		       ffa_ns_res_state.desc_fragments[current_index];
+
+	/* Need to take into account the header. */
+	*amd += (amd_count + 1) % FFA_NS_RES_INFO_GET_MAX_AMDS_PER_PAGE;
+
+	return true;
+}
+
+/**
+ * Traverses the page table for the VM provided searching for
+ * memory regions marked as non-secure. If any are found, an
+ * AMD is updated with the appropriate information related to the
+ * VM and the memory region. This continues until no non-secure
+ * memory regions are found.
+ */
+static bool api_ffa_ns_res_info_get_vm_ns_memory(
+	struct vm_locked vm, struct ffa_resource_info_desc_header *header)
+{
+	bool success = true;
+	uintptr_t start_addr = 0;
+
+	while (success) {
+		mm_mode_t mode;
+		uintptr_t begin;
+		uintptr_t end;
+
+		success = vm_get_range_by_mode(vm, &begin, &end, MM_MODE_NS,
+					       &start_addr, &mode);
+
+		/*
+		 * Populate the AMD on success. We want to skip if
+		 * the mode is marked MM_MODE_UNOWNED. This prevents
+		 * us from creating duplicate AMDs when traversing
+		 * the share_states structure.
+		 */
+		if (success && ((mode & MM_MODE_UNOWNED) == 0)) {
+			ffa_amd_permissions_t permissions;
+			bool ret_val;
+			struct ffa_address_map_desc *amd;
+			uint64_t base_address = begin;
+			uint32_t page_count = ((end - begin) / PAGE_SIZE) + 1;
+			bool privileged = !vm.vm->el0_partition;
+
+			/* Set permissions. */
+			permissions = ffa_memory_amd_permissions_from_mm_mode(
+				mode, privileged);
+
+			/* Acquire the AMD. */
+			ret_val = api_ffa_ns_res_info_get_acquire_amd(
+				&amd, header->amd_count);
+			if (!ret_val) {
+				return false;
+			}
+
+			/* Setup the AMD. */
+			ffa_ns_res_info_get_amd_init(
+				amd, base_address, page_count, permissions,
+				vm.vm->id,
+				FFA_NS_RES_INFO_GET_DIRECTLY_ACC_FLAG);
+			header->amd_count += 1;
+
+			dlog_verbose(
+				"%s: Valid base NS PA: %lx found in VM: %x\n",
+				__func__, base_address, vm.vm->id);
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Traverses the share_states structure searching for non-secure
+ * memory currently in the process of being shared with VMs. If
+ * any are found, an AMD is updated with the appropriate information
+ * related to the VM and the memory region. This continues until no
+ * non-secure memory regions are found.
+ */
+static bool api_ffa_ns_res_info_get_shared_memory(
+	ffa_id_t target_id, struct ffa_resource_info_desc_header *header)
+{
+	bool success = true;
+	uint16_t memory_index = 0;
+	uint16_t receiver_index = 0;
+	uint16_t constituent_index = 0;
+
+	while (success) {
+		bool ret_val;
+		struct ffa_address_map_desc *amd;
+
+		/* Acquire the AMD. */
+		ret_val = api_ffa_ns_res_info_get_acquire_amd(
+			&amd, header->amd_count);
+		if (!ret_val) {
+			return false;
+		}
+
+		/* Upon success, AMD and indices will be updated. */
+		success = ffa_memory_get_share_states_info(
+			amd, target_id, &memory_index, &receiver_index,
+			&constituent_index);
+
+		if (success) {
+			header->amd_count += 1;
+
+			dlog_verbose(
+				"%s: Valid base NS PA: %lx shared w/ VM: %x\n",
+				__func__, amd->base_address, amd->endpoint_id);
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Traverses NWd VMs searching for mapped RX/TX buffers. If any
+ * are mapped, an AMD is updated with the appropriate information
+ * related to the VM and the buffer. This continues until no mapped
+ * RX/TX buffers are found. Note that all NWd RX/TX buffers are
+ * indirectly accessible by all SPs, as such, the endpoint_id in
+ * the AMD is marked with HF_SPMC_VM_ID to indicate this.
+ */
+static bool api_ffa_ns_res_info_get_rx_tx_buffers(
+	struct ffa_resource_info_desc_header *header)
+{
+	bool success = true;
+	uint16_t current_index = 0;
+	bool check_rx_buffer = true;
+	bool buffer_mapped;
+
+	while (success) {
+		bool ret_val;
+		ffa_id_t nwd_id;
+		struct ffa_address_map_desc *amd;
+
+		/* Acquire the AMD. */
+		ret_val = api_ffa_ns_res_info_get_acquire_amd(
+			&amd, header->amd_count);
+		if (!ret_val) {
+			return false;
+		}
+
+		/* Acquire the RX/TX buffer information. */
+		success = ffa_get_nwd_rxtx_buffer_info(amd, check_rx_buffer,
+						       &buffer_mapped,
+						       &current_index, &nwd_id);
+
+		/* After checking the TX buffer we move onto the next VM. */
+		if (!check_rx_buffer) {
+			current_index++;
+		}
+
+		/*
+		 * After checking the RX buffer, we need to check the TX buffer.
+		 */
+		check_rx_buffer = !check_rx_buffer;
+
+		/*
+		 * Successful if there is a valid VM and the buffer was mapped.
+		 */
+		if (success && buffer_mapped) {
+			header->amd_count += 1;
+
+			dlog_verbose(
+				"%s: RX/TX Buffer: %lx mapped to NWd VM: %x\n",
+				__func__, amd->base_address, nwd_id);
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Generates the data for ffa_ns_res_info_get. Responsible for calling
+ * the appropriate helper functions to traverse each of the relevant
+ * memory regions generating AMDs for all appropriate memory regions.
+ * Responsible for setting the resource descriptor header.
+ */
+static struct ffa_value api_ffa_ns_res_info_get_generate_data(
+	ffa_id_t target_id)
+{
+	bool success = true;
+	struct ffa_resource_info_desc_header *header;
+	bool id_found = false;
+
+	/* Indicies should be 0. */
+	assert(ffa_ns_res_state.alloc_index == 0 &&
+	       ffa_ns_res_state.written_size == 0);
+
+	/* Allocate the resource descriptor. */
+	ffa_ns_res_state.desc_fragments[ffa_ns_res_state.alloc_index] =
+		mpool_alloc(&api_page_pool);
+	if (ffa_ns_res_state.desc_fragments[ffa_ns_res_state.alloc_index] ==
+	    NULL) {
+		dlog_error("%s: Failed to allocate resource descriptor\n",
+			   __func__);
+		return ffa_error(FFA_NO_MEMORY);
+	}
+
+	/*
+	 * Initialize the resource descriptor header.
+	 * NOTE: Resource Descriptor Header = 128 bits = 16 bytes
+	 *       Address Map Descriptor = 128 bits = 16 bytes
+	 *       Resource Descriptor = Header + AMD[x] = 16 + (16 * x)
+	 *       1 Page = 4096 bytes, # of AMDs = 255 + 1 Header = 4k
+	 */
+	header = ffa_ns_res_state.desc_fragments[ffa_ns_res_state.alloc_index];
+	header->amd_size = sizeof(struct ffa_address_map_desc);
+	header->amd_count = 0;
+	header->amd_offset = sizeof(struct ffa_resource_info_desc_header);
+
+	/*
+	 * Iterate through the partitions state to inspect their page table
+	 * information.
+	 */
+	for (ffa_vm_count_t vm_idx = 0;
+	     ((vm_idx < vm_get_count()) && (!id_found)); vm_idx++) {
+		struct vm_locked vm_locked;
+		struct vm *vm = vm_find_index(vm_idx);
+
+		assert(vm != NULL);
+
+		vm_locked = vm_lock(vm);
+
+		dlog_verbose(
+			"%s: idx: %d, id: %x, vm_count: %d, target_id: %x\n",
+			__func__, vm_idx, vm_locked.vm->id, vm_get_count(),
+			target_id);
+
+		/*
+		 * If a specific target endpoint ID has been specified,
+		 * only look for that ID.
+		 */
+		id_found = (target_id != 0 && target_id == vm_locked.vm->id);
+
+		/* Traverse the page table if we have a valid ID. */
+		if (id_found || target_id == 0) {
+			success = api_ffa_ns_res_info_get_vm_ns_memory(
+				vm_locked, header);
+		}
+
+		vm_unlock(&vm_locked);
+
+		/*
+		 * If we ran into a memory issue during traversal, exit.
+		 */
+		if (!success) {
+			return ffa_error(FFA_NO_MEMORY);
+		}
+	}
+
+	/*
+	 * If the target endpoint ID was specified but couldn't be
+	 * found, invalid endpoint ID.
+	 */
+	if (!id_found && target_id != 0) {
+		dlog_error("%s: Invalid Endpoint ID: %x\n", __func__,
+			   target_id);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	/* Iterate through the RX/TX buffers. */
+	success = api_ffa_ns_res_info_get_rx_tx_buffers(header);
+	if (!success) {
+		return ffa_error(FFA_NO_MEMORY);
+	}
+
+	/* Iterate through the share_states structure. */
+	success = api_ffa_ns_res_info_get_shared_memory(target_id, header);
+	if (!success) {
+		return ffa_error(FFA_NO_MEMORY);
+	}
+
+	return (struct ffa_value){.func = FFA_SUCCESS_64};
+}
+
+/**
+ * Copies the ffa_ns_res_info_get data from the internal
+ * descriptor fragments array, which holds the header and
+ * AMDs, to the caller's RX buffer. Note that multiple calls
+ * may be required to copy out all data.
+ */
+static struct ffa_value api_ffa_ns_res_info_get_copy_data(
+	struct vm_locked *from_locked, uint32_t *current_size,
+	uint32_t *remaining_size)
+{
+	struct ffa_resource_info_desc_header *header;
+	uint32_t total_size;
+	uint32_t amd_size;
+	void *rx_buffer;
+	uint8_t resp_index;
+
+	/* Header will always be at index 0. */
+	header = ffa_ns_res_state.desc_fragments[0];
+
+	/* Make sure we have data available. */
+	if (header == NULL) {
+		dlog_error("%s: No data has been generated\n", __func__);
+		return ffa_error(FFA_ABORTED);
+	}
+
+	/* Copy the contents of the descriptor to the RX buffer. */
+	rx_buffer = from_locked->vm->mailbox.recv;
+
+	/* Calculate the AMD size. */
+	if (mul_overflow(sizeof(struct ffa_address_map_desc), header->amd_count,
+			 &amd_size)) {
+		dlog_error("%s: Overflow occurred calulating amd_size\n",
+			   __func__);
+		return ffa_error(FFA_ABORTED);
+	}
+
+	/* Calculate the total size. */
+	if (add_overflow(sizeof(struct ffa_resource_info_desc_header), amd_size,
+			 &total_size)) {
+		dlog_error("%s: Overflow occurred calculating total_size\n",
+			   __func__);
+		return ffa_error(FFA_ABORTED);
+	}
+
+	/* Determine the size of the current transaction. */
+	*current_size = total_size - ffa_ns_res_state.written_size;
+	if (*current_size >= PAGE_SIZE) {
+		*current_size = PAGE_SIZE;
+	}
+
+	/* Calculate the current response index. */
+	resp_index = ffa_ns_res_state.written_size / PAGE_SIZE;
+
+	/* Update the rx buffer info. */
+	from_locked->vm->mailbox.recv_func = FFA_NS_RES_INFO_GET;
+	from_locked->vm->mailbox.recv_size = *current_size;
+	from_locked->vm->mailbox.recv_sender = HF_VM_ID_BASE;
+	if (!memcpy_trapped(rx_buffer, *current_size,
+			    ffa_ns_res_state.desc_fragments[resp_index],
+			    *current_size)) {
+		dlog_error("%s: Failed to copy to RX buffer of VM %x\n",
+			   __func__, from_locked->vm->id);
+		return ffa_error(FFA_ABORTED);
+	}
+
+	/* Determine if we are done sending data. */
+	ffa_ns_res_state.written_size += *current_size;
+	*remaining_size = total_size - ffa_ns_res_state.written_size;
+
+	return (struct ffa_value){.func = FFA_SUCCESS_64};
+}
+
+struct ffa_value api_ffa_ns_res_info_get(struct vcpu *current,
+					 struct ffa_value args)
+{
+	struct ffa_value ret;
+	struct vm_locked from_locked;
+	uint32_t current_size;
+	uint32_t remaining_size;
+	ffa_id_t target_id = ffa_ns_res_info_get_target_id(args);
+	uint16_t resource_type = ffa_ns_res_info_get_resource_type(args);
+	uint8_t request_type = ffa_ns_res_info_get_request_type(args);
+
+	/* Validate the target_id. */
+	if (target_id == 0 && ffa_ns_res_info_get_endpoint_valid(args)) {
+		dlog_error("%s: Valid flag set but target ID is 0\n", __func__);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	if (target_id != 0 && !ffa_is_sp_id(target_id)) {
+		dlog_error("%s: Invalid target ID\n", __func__);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	/* Validate the resource type. */
+	if (resource_type > 0) {
+		dlog_error("%s: Invalid resource type\n", __func__);
+		return ffa_error(FFA_INVALID_PARAMETERS);
+	}
+
+	/* Lock the spinlocks. */
+	sl_lock(&ffa_ns_res_state.lock_instance);
+	from_locked = vm_lock(current->vm);
+
+	/* Forward the call to the SPMC if needed. */
+	if (ffa_ns_res_info_get_forward(from_locked, args, &ret)) {
+		dlog_verbose("%s: Call has been forwarded\n", __func__);
+		goto unlock;
+	}
+
+	/* Determine if we need to generate the data. */
+	if (request_type == FFA_NS_RES_INFO_GET_REQ_START_FLAGS) {
+		ret = api_ffa_ns_res_info_get_generate_data(target_id);
+
+		/* If there was an issue generating the data, exit. */
+		if (ret.func != FFA_SUCCESS_64) {
+			dlog_error("%s: Failed to generate info\n", __func__);
+			goto unlock;
+		}
+	}
+
+	/* Acquire receiver's RX buffer. */
+	if (!ffa_setup_acquire_receiver_rx(from_locked, &ret)) {
+		dlog_error("%s: Failed to acquire RX buffer for VM %x\n",
+			   __func__, from_locked.vm->id);
+		ret = ffa_error(FFA_RETRY);
+		goto unlock;
+	}
+
+	/* Check if the mailbox is busy. */
+	if (vm_is_mailbox_busy(from_locked)) {
+		dlog_error("%s: RX buffer not ready\n", __func__);
+		ret = ffa_error(FFA_RETRY);
+		goto unlock;
+	}
+
+	/* Copy the data generated to the callers RX buffer. */
+	ret = api_ffa_ns_res_info_get_copy_data(&from_locked, &current_size,
+						&remaining_size);
+
+	/* If there was an issue copying the data, exit. */
+	if (ret.func != FFA_SUCCESS_64) {
+		dlog_error("%s: Failed to copy AMD descriptors\n", __func__);
+		goto unlock;
+	}
+
+	/* Update the sizes. */
+	ret.arg2 = ((uint64_t)current_size << 32) | remaining_size;
+
+unlock:
+	/* Unlock the spinlocks. */
+	vm_unlock(&from_locked);
+	sl_unlock(&ffa_ns_res_state.lock_instance);
+
+	/*
+	 * If there was any error or we are done sending data,
+	 * initialize state.
+	 */
+	if (ret.func != FFA_SUCCESS_64 || remaining_size == 0) {
+		ffa_ns_res_info_get_state_reset();
+	}
+
+	return ret;
+}
+
+/**
+ * Frees all allocated fragments and resets the state
+ * information for ffa_ns_res_info_get.
+ */
+void ffa_ns_res_info_get_state_reset(void)
+{
+	sl_lock(&ffa_ns_res_state.lock_instance);
+
+	for (uint8_t i = 0; i < FFA_NS_RES_INFO_GET_MAX_FRAGMENTS; i++) {
+		if (ffa_ns_res_state.desc_fragments[i] != NULL) {
+			mpool_free(&api_page_pool,
+				   ffa_ns_res_state.desc_fragments[i]);
+		}
+	}
+
+	ffa_ns_res_state.alloc_index = 0;
+	ffa_ns_res_state.written_size = 0;
+
+	sl_unlock(&ffa_ns_res_state.lock_instance);
 }

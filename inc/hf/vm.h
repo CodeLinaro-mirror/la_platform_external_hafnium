@@ -116,13 +116,6 @@ struct notifications {
 	 * ID, and bit position in 'ffa_notifications_bitmap_t'.
 	 */
 	ffa_id_t bindings_sender_id[MAX_FFA_NOTIFICATIONS];
-	ffa_notifications_bitmap_t bindings_per_vcpu;
-
-	/* The index of the array below relates to the ID of the VCPU.
-	 * This is a dynamically allocated array of struct
-	 * notifications_state and has as many entries as vcpu_count.
-	 */
-	struct notifications_state *per_vcpu;
 	struct notifications_state global;
 };
 
@@ -166,11 +159,33 @@ struct smc_whitelist {
 	bool permissive;
 };
 
+/*
+ * Implementation defined states for a VM (or SP). Refer to `vm_set_state`
+ * helper for documentation of legal transitions.
+ */
+enum vm_state {
+	/* VM has not yet been created. This is the default value. */
+	VM_STATE_NULL,
+
+	/* VM has been created and initialized by partition manager. */
+	VM_STATE_CREATED,
+
+	/*
+	 * At least one execution context of the VM has been given CPU cycles to
+	 * initialize itself.
+	 */
+	VM_STATE_RUNNING,
+
+	/* The VM has been aborted due to a fatal error. */
+	VM_STATE_ABORTING,
+};
+
 /* NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding) */
 struct vm {
 	ffa_id_t id;
 	struct ffa_uuid uuids[PARTITION_MAX_UUIDS];
 	enum ffa_version ffa_version;
+	enum vm_state state;
 
 	/*
 	 * Whether this FF-A instance has negotiated an FF-A version through a
@@ -217,8 +232,6 @@ struct vm {
 		bool vm_created;
 		bool vm_destroyed;
 	} vm_availability_messages;
-
-	atomic_bool aborting;
 
 	/**
 	 * Booting parameters (FF-A SP partitions).
@@ -273,6 +286,18 @@ struct vm {
 
 	/* List entry pointing to the next VM in the boot order list. */
 	struct list_entry boot_list_node;
+
+	/**
+	 * Abort action taken by SPMC if the vCPU of this partition encounters
+	 * a fatal error.
+	 */
+	enum abort_action abort_action;
+
+	/**
+	 * Whether the partition supports all the states defined in the
+	 * Partition Lifecycle guidance.
+	 */
+	bool lifecycle_support;
 };
 
 /** Encapsulates a VM whose lock is held. */
@@ -292,6 +317,7 @@ struct vm *vm_init(ffa_id_t id, ffa_vcpu_count_t vcpu_count,
 bool vm_init_next(ffa_vcpu_count_t vcpu_count, struct mpool *ppool,
 		  struct vm **new_vm, bool el0_partition,
 		  uint8_t dma_device_count);
+bool vm_reinit(struct vm *vm, struct mpool *ppool);
 ffa_vm_count_t vm_get_count(void);
 struct vm *vm_find(ffa_id_t id);
 struct vm_locked vm_find_locked(ffa_id_t id);
@@ -314,7 +340,10 @@ void vm_identity_commit(struct vm_locked vm_locked, paddr_t begin, paddr_t end,
 bool vm_unmap(struct vm_locked vm_locked, paddr_t begin, paddr_t end,
 	      struct mpool *ppool);
 void vm_ptable_defrag(struct vm_locked vm_locked, struct mpool *ppool);
+void vm_free_ptables(struct vm *vm, struct mpool *ppool);
 bool vm_unmap_hypervisor(struct vm_locked vm_locked, struct mpool *ppool);
+void vm_unmap_rxtx(struct vm_locked vm_locked, struct mpool *ppool);
+void vm_unmap_memory_regions(struct vm_locked vm_locked, struct mpool *ppool);
 
 bool vm_mem_get_mode(struct vm_locked vm_locked, ipaddr_t begin, ipaddr_t end,
 		     mm_mode_t *mode);
@@ -322,37 +351,29 @@ bool vm_iommu_mm_identity_map(struct vm_locked vm_locked, paddr_t begin,
 			      paddr_t end, mm_mode_t mode, struct mpool *ppool,
 			      ipaddr_t *ipa, uint8_t dma_device_id);
 
-void vm_notifications_init(struct vm *vm, ffa_vcpu_count_t vcpu_count,
-			   struct mpool *ppool);
+void vm_notifications_init(struct vm *vm);
+void vm_reset_notifications(struct vm_locked vm_locked);
 bool vm_mailbox_state_busy(struct vm_locked vm_locked);
 bool vm_are_notifications_pending(struct vm_locked vm_locked, bool from_vm,
 				  ffa_notifications_bitmap_t notifications);
 bool vm_are_fwk_notifications_pending(struct vm_locked vm_locked);
 bool vm_are_global_notifications_pending(struct vm_locked vm_locked);
-bool vm_are_per_vcpu_notifications_pending(struct vm_locked vm_locked,
-					   ffa_vcpu_index_t vcpu_id);
 bool vm_are_notifications_enabled(struct vm *vm);
 bool vm_locked_are_notifications_enabled(struct vm_locked vm_locked);
-bool vm_notifications_validate_per_vcpu(struct vm_locked vm_locked,
-					bool is_from_vm, bool is_per_vcpu,
-					ffa_notifications_bitmap_t notif);
 bool vm_notifications_validate_bound_sender(
 	struct vm_locked vm_locked, bool is_from_vm, ffa_id_t sender_id,
 	ffa_notifications_bitmap_t notifications);
-bool vm_notifications_validate_binding(struct vm_locked vm_locked,
-				       bool is_from_vm, ffa_id_t sender_id,
-				       ffa_notifications_bitmap_t notifications,
-				       bool is_per_vcpu);
+bool vm_notifications_validate_binding(
+	struct vm_locked vm_locked, bool is_from_vm, ffa_id_t sender_id,
+	ffa_notifications_bitmap_t notifications);
 void vm_notifications_update_bindings(struct vm_locked vm_locked,
 				      bool is_from_vm, ffa_id_t sender_id,
-				      ffa_notifications_bitmap_t notifications,
-				      bool is_per_vcpu);
+				      ffa_notifications_bitmap_t notifications);
 void vm_notifications_partition_set_pending(
 	struct vm_locked vm_locked, bool is_from_vm,
-	ffa_notifications_bitmap_t notifications, ffa_vcpu_index_t vcpu_id,
-	bool is_per_vcpu);
+	ffa_notifications_bitmap_t notifications);
 ffa_notifications_bitmap_t vm_notifications_partition_get_pending(
-	struct vm_locked vm_locked, bool is_from_vm, ffa_vcpu_index_t vcpu_id);
+	struct vm_locked vm_locked, bool is_from_vm);
 void vm_notifications_framework_set_pending(
 	struct vm_locked vm_locked, ffa_notifications_bitmap_t notifications);
 ffa_notifications_bitmap_t vm_notifications_framework_get_pending(
@@ -419,3 +440,9 @@ struct vm *vm_get_boot_vm(void);
 struct vm *vm_get_boot_vm_secondary_core(void);
 struct vm *vm_get_next_boot(struct vm *vm);
 struct vm *vm_get_next_boot_secondary_core(struct vm *vm);
+enum vm_state vm_read_state(struct vm *vm);
+bool vm_set_state(struct vm_locked vm_locked, enum vm_state to_state);
+bool vm_is_discoverable(struct vm *vm);
+bool vm_get_range_by_mode(struct vm_locked vm_locked, uintptr_t *begin,
+			  uintptr_t *end, mm_mode_t mode, uintptr_t *start_addr,
+			  mm_mode_t *ptable_mode);

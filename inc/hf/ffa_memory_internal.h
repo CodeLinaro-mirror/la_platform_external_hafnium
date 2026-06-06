@@ -16,7 +16,6 @@
 #include "hf/mm.h"
 #define MAX_MEM_SHARES 100
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "hf/check.h"
@@ -126,6 +125,13 @@ struct ffa_memory_share_state {
 	 * ownership and exclusive access.
 	 */
 	bool memory_protected;
+
+	/*
+	 * Indicates that a deferred reclaim is pending once all borrowers
+	 * have relinquished the memory region. It is set when an owner aborts
+	 * but SPM's attempt to reclaim the memory region fails.
+	 */
+	bool deferred_reclaim_pending;
 };
 
 /**

@@ -40,7 +40,7 @@ void plat_psci_init(void)
 	 * Register the SPMC secondary cold boot entry point at the secure
 	 * physical FF-A instance (to the SPMD).
 	 */
-	res = smc_ffa_call(
+	res = smc_ffa_call_ext(
 		(struct ffa_value){.func = FFA_SECONDARY_EP_REGISTER_64,
 				   .arg1 = (uintreg_t)&cpu_entry});
 
@@ -141,27 +141,17 @@ struct vcpu *plat_psci_cpu_resume(struct cpu *c)
 	/* Lock the vCPU to update its fields. */
 	vcpu_locked = vcpu_lock(boot_vcpu);
 
-	/* Pin the vCPU to this CPU. */
-	boot_vcpu->cpu = c;
-
-	vcpu_secondary_reset_and_start(vcpu_locked, boot_vcpu->vm->secondary_ep,
-				       0ULL);
-
-	/* Set the vCPU's state to RUNNING. */
-	vcpu_set_running(vcpu_locked, NULL);
-
-	/* vCPU restarts in runtime model for SP initialization. */
-	boot_vcpu->rt_model = RTM_SP_INIT;
-
-	/* Set the designated GP register with the core linear id. */
-	vcpu_set_phys_core_idx(boot_vcpu);
+	/* Bootstrap the SP vCPU on this CPU. */
+	vcpu_bootstrap(vcpu_locked, c, true);
 
 	if (cpu_index(c) == PRIMARY_CPU_IDX) {
-		/*
-		 * Boot information is passed by the SPMC to the SP's execution
-		 * context only on the primary CPU.
-		 */
-		vcpu_set_boot_info_gp_reg(boot_vcpu);
+		struct vm_locked vm_locked;
+
+		vcpu_unlock(&vcpu_locked);
+		vm_locked = vm_lock(boot_vm);
+		vcpu_locked = vcpu_lock(boot_vcpu);
+		vm_set_state(vm_locked, VM_STATE_RUNNING);
+		vm_unlock(&vm_locked);
 	}
 
 	vcpu_unlock(&vcpu_locked);

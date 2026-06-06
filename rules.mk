@@ -197,7 +197,7 @@ HAFNIUM_FLAGS += \
 	-gdwarf-4 \
 	-fcolor-diagnostics \
 	-fstack-protector-all \
-	-std=c11 \
+	-std=c23 \
 	-ffunction-sections \
 	-fdata-sections \
 	-flto \

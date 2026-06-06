@@ -6,8 +6,6 @@
  * https://opensource.org/licenses/BSD-3-Clause.
  */
 
-#include <stdnoreturn.h>
-
 #include "hf/arch/barriers.h"
 #include "hf/arch/gicv3.h"
 #include "hf/arch/host_timer.h"
@@ -165,7 +163,7 @@ void maybe_invalidate_tlb(struct vcpu *vcpu)
 	}
 }
 
-noreturn void irq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
+[[noreturn]] void irq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
 {
 	(void)elr;
 	(void)spsr;
@@ -173,7 +171,7 @@ noreturn void irq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
 	panic("IRQ from current exception level.");
 }
 
-noreturn void fiq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
+[[noreturn]] void fiq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
 {
 	(void)elr;
 	(void)spsr;
@@ -181,7 +179,7 @@ noreturn void fiq_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
 	panic("FIQ from current exception level.");
 }
 
-noreturn void serr_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
+[[noreturn]] void serr_current_exception_noreturn(uintreg_t elr, uintreg_t spsr)
 {
 	(void)elr;
 	(void)spsr;
@@ -585,7 +583,15 @@ static bool ffa_handler(struct ffa_value *args, struct vcpu *current,
 		*args = api_ffa_console_log(*args, current);
 		return true;
 	case FFA_ERROR_32:
-		*args = ffa_cpu_cycles_error_32(current, next, args->arg2);
+		*args = ffa_cpu_cycles_error_32(current, next, args->arg2,
+						api_get_ppool());
+		return true;
+	case FFA_ABORT_32:
+	case FFA_ABORT_64:
+		*args = api_ffa_abort(current, next, args);
+		return true;
+	case FFA_NS_RES_INFO_GET:
+		*args = api_ffa_ns_res_info_get(current, *args);
 		return true;
 
 	default:
@@ -976,7 +982,8 @@ static void spmd_group0_intr_delegate(void)
 
 	dlog_verbose("Delegating Group0 interrupt to SPMD\n");
 
-	ret = smc_ffa_call((struct ffa_value){.func = FFA_EL3_INTR_HANDLE_32});
+	ret = smc_ffa_call_ext(
+		(struct ffa_value){.func = FFA_EL3_INTR_HANDLE_32});
 
 	/* Check if the Group0 interrupt was handled successfully. */
 	CHECK(ret.func == FFA_SUCCESS_32);
@@ -1047,7 +1054,7 @@ struct vcpu *fiq_lower(void)
 #endif
 }
 
-noreturn struct vcpu *serr_lower(void)
+[[noreturn]] struct vcpu *serr_lower(void)
 {
 	/*
 	 * SError exceptions should be isolated and handled by the responsible
@@ -1111,6 +1118,66 @@ static struct vcpu_fault_info fault_info_init(uintreg_t esr,
 	return r;
 }
 
+/**
+ * Aborts execution of a partition when a fatal error occurs on a vCPU and
+ * triggers the SPMC to reclaim all resources allocated to it.
+ */
+struct ffa_value ffa_partition_abort(struct vcpu *current, struct vcpu **next)
+{
+	struct vm_locked vm_locked;
+	struct ffa_value ret;
+	struct vcpu_locked current_locked;
+
+	dlog_notice("Aborting VM %#x vCPU %u\n", current->vm->id,
+		    vcpu_index(current));
+
+	vm_locked = vm_lock(current->vm);
+
+	CHECK(vm_set_state(vm_locked, VM_STATE_ABORTING));
+	current_locked = vcpu_lock(current);
+
+	/*
+	 * A partition exection is in ABORTED state after it encounters a fatal
+	 * error.
+	 */
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_ABORTED));
+
+	/*
+	 * SPMC de-allocates and/or uninitializes all the resources allocated
+	 * to the partition.
+	 */
+	ffa_vm_free_resources(vm_locked, api_get_ppool());
+
+	/*
+	 * Remove VM's node from boot list if a partition aborts during runtime.
+	 * This facilitates booting other partitions according to boot order
+	 * even if this partition aborts during initialization.
+	 */
+	if (current->rt_model != RTM_SP_INIT) {
+		list_remove(&(vm_locked.vm->boot_list_node));
+	}
+
+	if (current->vm->abort_action == ACTION_DESTROY) {
+		vm_set_state(vm_locked, VM_STATE_NULL);
+	}
+	vm_unlock(&vm_locked);
+
+	/*
+	 * Move the vCPU to STOPPED state as all its resources have been
+	 * reclaimed by SPMC by now.
+	 */
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_STOPPED));
+
+	/*
+	 * SPMC performs necessary operations based on the abort action for
+	 * SP.
+	 */
+	ret = ffa_cpu_cycles_abort(&current_locked, next);
+	vcpu_unlock(&current_locked);
+
+	return ret;
+}
+
 struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 {
 	struct vcpu *vcpu = current();
@@ -1166,7 +1233,8 @@ struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 			 * page.
 			 */
 			if (!resume || ((esr & 0x3f) == 0x21)) {
-				return api_abort(vcpu);
+				ffa_partition_abort(vcpu, &new_vcpu);
+				return new_vcpu;
 			}
 		}
 
@@ -1189,7 +1257,8 @@ struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 
 		if (is_el0_partition) {
 			dlog_warning("Instruction abort on EL0 partition\n");
-			return api_abort(vcpu);
+			ffa_partition_abort(vcpu, &new_vcpu);
+			return new_vcpu;
 		}
 
 		/* Inform the EL1 of the instruction abort. */
@@ -1203,7 +1272,8 @@ struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 	case EC_HVC:
 		if (is_el0_partition) {
 			dlog_warning("Unexpected HVC Trap on EL0 partition\n");
-			return api_abort(vcpu);
+			ffa_partition_abort(vcpu, &new_vcpu);
+			return new_vcpu;
 		}
 		return hvc_handler(vcpu);
 
@@ -1233,7 +1303,8 @@ struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 	}
 
 	if (is_el0_partition) {
-		return api_abort(vcpu);
+		ffa_partition_abort(vcpu, &new_vcpu);
+		return new_vcpu;
 	}
 
 	/*
@@ -1253,6 +1324,7 @@ struct vcpu *sync_lower_exception(uintreg_t esr, uintreg_t far)
 struct vcpu *handle_system_register_access(uintreg_t esr_el2)
 {
 	struct vcpu *vcpu = current();
+	struct vcpu *new_vcpu = NULL;
 	ffa_id_t vm_id = vcpu->vm->id;
 	uintreg_t ec = GET_ESR_EC(esr_el2);
 	bool is_el0_partition = vcpu->vm->el0_partition;
@@ -1287,7 +1359,8 @@ struct vcpu *handle_system_register_access(uintreg_t esr_el2)
 			dlog_warning(
 				"Unexpected system register access by EL0 "
 				"partition\n");
-			return api_abort(vcpu);
+			ffa_partition_abort(vcpu, &new_vcpu);
+			return new_vcpu;
 		}
 
 		inject_el1_sysreg_trap_exception(vcpu, esr_el2);

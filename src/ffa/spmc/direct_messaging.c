@@ -147,8 +147,7 @@ void ffa_direct_msg_unwind_call_chain_ffa_direct_resp(
 	struct vcpu *current = current_locked.vcpu;
 
 	assert(current->call_chain.next_node == NULL);
-	current->scheduling_mode = NONE;
-	current->rt_model = RTM_NONE;
+	vcpu_reset_mode(current_locked);
 
 	/* Allow interrupts if they were masked earlier. */
 	ffa_interrupts_unmask(current);
@@ -305,7 +304,7 @@ void spmc_exit_to_nwd(struct vcpu *owd_vcpu)
 	}
 }
 
-void build_psci_off_frmk_msg(struct vcpu *target_vcpu)
+static void build_psci_off_frmk_msg(struct vcpu *target_vcpu)
 {
 	struct vcpu_locked target_locked;
 
@@ -517,6 +516,18 @@ static void handle_spmd_to_spmc_framework_msg(struct ffa_value args,
 		*ret = handle_psci_framework_msg(args, current, next);
 		return;
 	}
+	case FFA_FRAMEWORK_MSG_PSCI_WARM_BOOT:
+		/*
+		 * Hafnium does not support forwarding PSCI warm boot framework
+		 * messages to the SPs. However, it is still reasonable to
+		 * return SUCCESS, since no errors have occurred and this
+		 * guarantees that the EL3 firmware component receives a valid
+		 * response.
+		 */
+		*ret = ffa_framework_msg_resp(HF_SPMC_VM_ID, HF_SPMD_VM_ID,
+					      FFA_FRAMEWORK_MSG_PSCI_RESP,
+					      PSCI_RETURN_SUCCESS);
+		return;
 	case SPMD_FRAMEWORK_MSG_FFA_VERSION_REQ: {
 		struct ffa_value version_ret =
 			api_ffa_version(current, args.arg3);
@@ -564,6 +575,7 @@ bool ffa_direct_msg_handle_framework_msg(struct ffa_value args,
 		}
 		break;
 	case FFA_FRAMEWORK_MSG_PSCI_REQ:
+	case FFA_FRAMEWORK_MSG_PSCI_WARM_BOOT:
 	case SPMD_FRAMEWORK_MSG_FFA_VERSION_REQ:
 		handle_spmd_to_spmc_framework_msg(args, current, ret, next);
 		return true;
@@ -626,7 +638,7 @@ static struct ffa_value handle_sp_cpu_off_framework_resp(
 	vcpu_dir_req_reset_state(current_locked);
 
 	/* Turn off the vCPU.*/
-	current->state = VCPU_STATE_OFF;
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_OFF));
 	dlog_verbose("SPMC turned off vCPU%zu of SP%#x\n",
 		     cpu_index(current->cpu), current->vm->id);
 

@@ -19,14 +19,14 @@ config("compiler_defaults") {
 
     # Extra warnings that are not included in `-Wall`, `-Wextra`, or `-Wpedantic`:
     "-Wshift-sign-overflow",
-
+    "-Wimplicit-fallthrough",
     "-fstack-protector-all",
   ]
 
-  cflags_c = [ "-std=c11" ]
+  cflags_c = [ "-std=c23" ]
 
   cflags_cc = [
-    "-std=c++2a",
+    "-std=c++20",
     "-Wno-extra",
   ]
 }

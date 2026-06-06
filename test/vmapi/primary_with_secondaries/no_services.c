@@ -6,12 +6,10 @@
  * https://opensource.org/licenses/BSD-3-Clause.
  */
 
-#include <stdalign.h>
 #include <stdint.h>
 
 #include "hf/ffa_v1_0.h"
 #include "hf/mm.h"
-#include "hf/static_assert.h"
 #include "hf/std.h"
 
 #include "vmapi/hf/call.h"

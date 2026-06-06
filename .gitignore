@@ -15,3 +15,13 @@ tags
 
 # Used to pin dependencies by Poetry tool
 poetry.lock
+
+.vscode
+
+# Node.js dependencies
+node_modules/
+
+# Ignore Shrinkwrap related dynamic_overlay.yaml
+tools/shrinkwrap/configs/kokoro/fvp_hf_dynamic_overlay.yaml
+
+*__pycache__*

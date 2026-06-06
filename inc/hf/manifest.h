@@ -14,7 +14,6 @@
 #include "hf/ffa.h"
 #include "hf/ffa_partition_manifest.h"
 #include "hf/memiter.h"
-#include "hf/static_assert.h"
 #include "hf/string.h"
 #include "hf/vm.h"
 
@@ -96,6 +95,8 @@ enum manifest_return_code {
 	MANIFEST_ERROR_DMA_ACCESS_PERMISSIONS_OVERFLOW,
 	MANIFEST_ERROR_DMA_DEVICE_OVERFLOW,
 	MANIFEST_ERROR_VM_AVAILABILITY_MESSAGE_INVALID,
+	MANIFEST_ERROR_ILLEGAL_LIFECYCLE_SUPPORT,
+	MANIFEST_ERROR_ILLEGAL_ABORT_ACTION,
 };
 
 enum manifest_return_code manifest_init(struct mm_stage1_locked stage1_locked,

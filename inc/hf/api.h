@@ -22,6 +22,7 @@ static inline struct ffa_value api_ffa_interrupt_return(uint32_t id)
 }
 
 void api_init(struct mpool *ppool);
+struct mpool *api_get_ppool(void);
 struct vcpu *api_ffa_get_vm_vcpu(struct vm *vm, struct vcpu *current);
 void api_regs_state_saved(struct vcpu *vcpu);
 int64_t api_mailbox_writable_get(const struct vcpu *current);
@@ -36,7 +37,6 @@ struct vcpu *api_switch_to_primary(struct vcpu_locked current_locked,
 struct vcpu *api_preempt(struct vcpu *current);
 struct vcpu *api_wait_for_interrupt(struct vcpu *current);
 struct vcpu *api_vcpu_off(struct vcpu *current);
-struct vcpu *api_abort(struct vcpu *current);
 struct vcpu *api_wake_up(struct vcpu *current, struct vcpu *target_vcpu);
 
 int64_t api_interrupt_enable(uint32_t intid, bool enable,
@@ -154,6 +154,18 @@ void api_ffa_resume_direct_resp_target(struct vcpu_locked current_locked,
 				       struct vcpu **next,
 				       ffa_id_t receiver_vm_id,
 				       struct ffa_value to_ret,
-				       bool is_nwd_call_chain);
+				       bool is_nwd_call_chain,
+				       enum vcpu_state to_state);
 
 bool api_extended_args_are_zero(struct ffa_value *args);
+
+struct ffa_value api_ffa_abort(struct vcpu *current, struct vcpu **next,
+			       struct ffa_value *args);
+
+void api_direct_resp_unwind_call_chain_resume_target(
+	struct vcpu_locked *current_locked, struct vcpu **next,
+	struct vcpu_locked *next_locked, struct ffa_value to_ret,
+	enum vcpu_state to_state);
+
+struct ffa_value api_ffa_ns_res_info_get(struct vcpu *current,
+					 struct ffa_value args);

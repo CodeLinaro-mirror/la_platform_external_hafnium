@@ -6,7 +6,6 @@
  * https://opensource.org/licenses/BSD-3-Clause.
  */
 
-#include <stdalign.h>
 #include <stdint.h>
 
 #include "hf/arch/vm/interrupts.h"
@@ -17,9 +16,6 @@
 #include "test/hftest.h"
 
 alignas(4096) uint8_t kstack[2 * 4096];
-
-extern struct hftest_test hftest_begin[];
-extern struct hftest_test hftest_end[];
 
 void kmain(const void *fdt_ptr)
 {
@@ -40,7 +36,7 @@ void kmain(const void *fdt_ptr)
 	 */
 	exception_setup(NULL, NULL);
 
-	hftest_use_list(hftest_begin, hftest_end - hftest_begin);
+	dlog_enable_lock();
 
 	if (!fdt_size_from_header(fdt_ptr, &fdt_len) ||
 	    !fdt_init_from_ptr(&fdt, fdt_ptr, fdt_len)) {

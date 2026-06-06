@@ -105,7 +105,7 @@ static struct vcpu *ffa_interrupts_find_target_vcpu(struct vcpu *current,
 		 */
 		break;
 	case ARM_EL1_VIRT_TIMER_PHYS_INT:
-		/* Fall through */
+		[[fallthrough]];
 	case ARM_EL1_PHYS_TIMER_PHYS_INT:
 		panic("Timer interrupt not expected to fire: %u\n",
 		      interrupt_id);
@@ -135,7 +135,7 @@ static void ffa_interrupts_set_preempted_vcpu(
 	assert(preempted_vcpu != NULL);
 
 	target_vcpu->preempted_vcpu = preempted_vcpu;
-	preempted_vcpu->state = VCPU_STATE_PREEMPTED;
+	CHECK(vcpu_state_set(current_locked, VCPU_STATE_PREEMPTED));
 }
 
 /**
@@ -261,6 +261,22 @@ static struct vcpu *ffa_interrupts_signal_secure_interrupt(
 	/* Secure interrupt signaling and queuing for SP. */
 	switch (target_vcpu->state) {
 	case VCPU_STATE_WAITING:
+		/*
+		 * regs_available == false indicates the vCPU context has not
+		 * yet been saved, even though state was just set to WAITING.
+		 * Between marking WAITING and calling api_regs_state_saved, the
+		 * vCPU is still logically RUNNING. Treating it as WAITING here
+		 * would open a narrow race where another SPMC on a different
+		 * CPU could steal the vCPU lock and resume execution
+		 * prematurely. To avoid this, bail out when regs_available is
+		 * false and let the vCPU continue until its registers are
+		 * saved.
+		 */
+		if (!target_vcpu->regs_available) {
+			/* Interrupt has been injected in the vCPU state. */
+			break;
+		}
+
 		if (!target_vcpu->vm->sri_policy.intr_while_waiting) {
 			uint32_t inject_int_id = interrupt_resume_waiting(
 				current_locked, target_vcpu_locked);
@@ -362,6 +378,7 @@ static struct vcpu *ffa_interrupts_signal_secure_interrupt(
 		}
 		break;
 	case VCPU_STATE_RUNNING:
+	case VCPU_STATE_STARTING:
 		/*
 		 * Interrupt has been injected in the vCPU state.
 		 */
@@ -446,8 +463,7 @@ void ffa_interrupts_handle_secure_interrupt(struct vcpu *current,
 	 * execution context is resumed.
 	 */
 	if (target_vcpu->state == VCPU_STATE_ABORTED ||
-	    atomic_load_explicit(&target_vcpu->vm->aborting,
-				 memory_order_relaxed)) {
+	    vm_read_state(target_vcpu->vm) == VM_STATE_ABORTING) {
 		/* Clear fields corresponding to secure interrupt handling. */
 		vcpu_secure_interrupt_complete(target_vcpu_locked);
 		ffa_vm_disable_interrupts(target_vm_locked);
@@ -468,6 +484,7 @@ void ffa_interrupts_handle_secure_interrupt(struct vcpu *current,
 			 * Fall through in the case handling has not been fully
 			 * completed.
 			 */
+			[[fallthrough]];
 		default:
 			/*
 			 * Either invoke the handler related to partitions from
@@ -495,18 +512,14 @@ bool ffa_interrupts_inject_notification_pending_interrupt(
 	/*
 	 * Inject the NPI if:
 	 * - The targeted VM ID is from this world (i.e. if it is an SP).
-	 * - The partition has global pending notifications or there are
-	 *   pending per-vCPU notifications in the next vCPU.
+	 * - The partition has global pending notifications.
 	 */
 	if (vm_id_is_current_world(next_vm->id) &&
-	    (vm_are_per_vcpu_notifications_pending(
-		     receiver_locked, vcpu_index(target_locked.vcpu)) ||
-	     vm_are_global_notifications_pending(receiver_locked))) {
+	    vm_are_global_notifications_pending(receiver_locked)) {
 		vcpu_virt_interrupt_inject(target_locked,
 					   HF_NOTIFICATION_PENDING_INTID);
 		ret = true;
 	}
-
 	return ret;
 }
 
@@ -546,7 +559,7 @@ struct vcpu *ffa_interrupts_unwind_nwd_call_chain(struct vcpu *current_vcpu)
 
 	/* Removing a node from an existing call chain. */
 	current_vcpu->call_chain.prev_node = NULL;
-	current_vcpu->state = VCPU_STATE_PREEMPTED;
+	CHECK(vcpu_state_set(both_vcpu_locked.vcpu1, VCPU_STATE_PREEMPTED));
 
 	/*
 	 * SPMC applies the runtime model till when the vCPU transitions from

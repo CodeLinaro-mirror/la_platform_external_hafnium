@@ -3,13 +3,16 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/BSD-3-Clause.
-
+#
 # Select the project to build.
 PROJECT ?= reference
 
 TOOLCHAIN_LIB := $(shell clang --print-resource-dir)
 
 ENABLE_ASSERTIONS ?= 1
+
+COMMITLINT_FROM ?= HEAD~1
+COMMITLINT_TO ?= HEAD
 
 PLATFORM ?= default
 
@@ -35,12 +38,17 @@ ifeq ($(HAFNIUM_HERMETIC_BUILD),true)
 # Need to define at least one non-default target.
 all:
 	@$(CURDIR)/build/run_in_container.sh make PROJECT=$(PROJECT) \
-		ENABLE_ASSERTIONS=$(ENABLE_ASSERTIONS) $@
+		PLATFORM=$(PLATFORM) ENABLE_ASSERTIONS=$(ENABLE_ASSERTIONS) $@
 
 # Catch-all target.
 .DEFAULT:
 	@$(CURDIR)/build/run_in_container.sh make PROJECT=$(PROJECT) \
-		ENABLE_ASSERTIONS=$(ENABLE_ASSERTIONS) $@
+		PLATFORM=$(PLATFORM) ENABLE_ASSERTIONS=$(ENABLE_ASSERTIONS) $@
+
+.PHONY: commitlint
+commitlint:
+	@$(CURDIR)/build/run_in_container.sh bash build/commitlint.sh \
+                $(COMMITLINT_FROM) $(COMMITLINT_TO)
 
 else  # HAFNIUM_HERMETIC_BUILD
 
@@ -114,20 +122,6 @@ doc:
 	@echo "  BUILD DOCUMENTATION"
 	make --no-print-directory -C docs html
 
-# Named `test_` rather than `test` because make will not run the target if the
-# `test` directory has not changed.
-.PHONY: test_
-test_: all
-	./kokoro/test.sh
-
-.PHONY: test_spmc
-test_spmc: all
-	./kokoro/test_spmc.sh
-
-.PHONY: test_el3_spmc
-test_el3_spmc: all
-	./kokoro/test_el3_spmc.sh
-
 .PHONY: clean
 clean:
 	@$(NINJA) -C $(OUT_DIR) -t clean
@@ -142,6 +136,12 @@ format:
 	@echo "Formatting..."
 	@find src/ inc/ test/ project/ vmlib/ -name '*.c' -o -name '*.cc' -o -name '*.h' | xargs -n1 -P0 clang-format -style file -i
 	@find . -name '*.gn' -o -name '*.gni' | xargs -n1 -P0 $(GN) format
+
+.PHONY: check-format
+check-format:
+	@echo "Formatting..."
+	@find src/ inc/ test/ project/ vmlib/ -name '*.c' -o -name '*.cc' -o -name '*.h' | xargs -n1 -P0 clang-format -style file -i --dry-run --Werror
+	@find . -name '*.gn' -o -name '*.gni' | xargs -n1 -P0 $(GN) format --dry-run || echo "Build files are not formatted correctly"
 
 .PHONY: checkpatch
 checkpatch: $(CHECKPATCH_SCRIPT)
@@ -158,7 +158,7 @@ tidy: $(OUT_DIR)/build.ninja
 	@echo "Tidying..."
 	# TODO: enable readability-magic-numbers once there are fewer violations.
 	# TODO: enable for c++ tests as it currently gives spurious errors.
-	@find src/ test/ -name '*.c' | grep -v $(TIDY_IGNORE) | xargs run-clang-tidy -quiet -p $(OUT_DIR) -fix 2> /dev/null # silence useless "999 warnings generated." messages
+	@find src/ test/ -name '*.c' | grep -v $(TIDY_IGNORE) | xargs run-clang-tidy -quiet -p $(OUT_DIR) -fix | grep -v "warnings generated." # silence useless "999 warnings generated." messages
 
 # Named `license_` rather than `license_` because make will not run the target if the
 # `LICENSE` file has not changed.
@@ -170,5 +170,13 @@ license_:
 .PHONY: list
 list:
 	@build/check_platform_exists.py $(PROJECT)
+
+# Apply commit message linting using Commitlint.
+.PHONY: commitlint
+commitlint:
+	@build/commitlint.sh $(COMMITLINT_FROM) $(COMMITLINT_TO)
+
+# Test utilities
+include ./kokoro/kokoro.mk
 
 endif  # HAFNIUM_HERMETIC_BUILD

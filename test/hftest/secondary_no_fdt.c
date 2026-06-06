@@ -6,7 +6,6 @@
  * https://opensource.org/licenses/BSD-3-Clause.
  */
 
-#include <stdalign.h>
 #include <stdint.h>
 
 #include "hf/ffa.h"
@@ -20,9 +19,6 @@
 
 alignas(4096) uint8_t kstack[4096];
 
-extern struct hftest_test hftest_begin[];
-extern struct hftest_test hftest_end[];
-
 void test_main_secondary(size_t mem_size);
 
 void run_service_set_up(struct hftest_context *ctx, struct fdt *fdt)
@@ -30,7 +26,7 @@ void run_service_set_up(struct hftest_context *ctx, struct fdt *fdt)
 	hftest_service_set_up(ctx, fdt);
 }
 
-noreturn void kmain(size_t mem_size)
+[[noreturn]] void kmain(size_t mem_size)
 {
 	/*
 	 * Initialize the stage-1 MMU and identity-map the entire address space.

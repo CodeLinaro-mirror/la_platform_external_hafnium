@@ -31,7 +31,7 @@ IID_FILE="${TMP_DIR}/imgid.txt"
 	--build-arg LOCAL_UID="$(id -u)" \
 	--build-arg LOCAL_GID="$(id -g)" \
 	--iidfile="${IID_FILE}" \
-	-f "${SCRIPT_DIR}/docker/Dockerfile.local" \
+	-f "${SCRIPT_DIR}/docker/Dockerfile" \
 	"${SCRIPT_DIR}/docker"
 IMAGE_ID="$(cat ${IID_FILE})"
 
@@ -79,6 +79,16 @@ then
 	echo "WARNING: Docker seccomp profile is disabled!" 1>&2
 	ARGS+=(--cap-add=SYS_PTRACE --security-opt seccomp=unconfined)
 fi
+
+if [ -z "${HAFNIUM_FVP-}" ]
+then
+	HAFNIUM_FVP_DIR="${ROOT_DIR}/../fvp"
+else
+	HAFNIUM_FVP_DIR=$(dirname "$HAFNIUM_FVP")
+fi
+
+echo "Using FVP in: ${HAFNIUM_FVP_DIR}"
+
 # Propagate "HAFNIUM_*" environment variables.
 # Note: Cannot use `env | while` because the loop would run inside a child
 # process and would not have any effect on variables in the parent.
@@ -94,13 +104,31 @@ do
 		;;
 	esac
 done <<< "$(env)"
+
+# Forward PLATFORM to ensure it's preserved inside the container.
+if [ -n "${PLATFORM:-}" ]; then
+    ARGS+=(-e "PLATFORM=${PLATFORM}")
+fi
 # Set environment variable informing the build that we are running inside
 # a container.
 ARGS+=(-e HAFNIUM_HERMETIC_BUILD=inside)
 # Bind-mount the Hafnium root directory and the FVP directory. We mount them at
 # the same absolute location so that all paths match across the host and guest.
 ARGS+=(-v "${ROOT_DIR}":"${ROOT_DIR}")
-ARGS+=(-v "${ROOT_DIR}/../fvp":"${ROOT_DIR}/../fvp")
+ARGS+=(-v "${HAFNIUM_FVP_DIR}":"${HAFNIUM_FVP_DIR}")
+
+# Mount TF-A and TF-A-Tests source directories for use in shrinkwrap
+# Allow overriding via environment variables.
+TFA_DIR="${TFA_DIR:-${ROOT_DIR}/../trusted-firmware-a}"
+TFTF_DIR="${TFTF_DIR:-${ROOT_DIR}/../tf-a-tests}"
+
+# Note:
+# By default, this setup assumes that TF-A and TF-A-Tests repositories are checked
+# out in directories adjacent to the Hafnium source tree.
+# You can override these paths by setting TFA_DIR and TFTF_DIR environment variables.
+ARGS+=(-v "${TFA_DIR}:${TFA_DIR}")
+ARGS+=(-v "${TFTF_DIR}:${TFTF_DIR}")
+
 # Make all files outside of the Hafnium directory read-only to ensure that all
 # generated files are written there.
 ARGS+=(--read-only)
@@ -109,8 +137,24 @@ ARGS+=(--tmpfs /tmp)
 # Set working directory.
 ARGS+=(-w "${ROOT_DIR}")
 
+# Initialize Shrinkwrap environment before running the user-provided command
+# inside the container.
 echo "Running in container: $*" 1>&2
+
+# NOTE:
+# shrinkwrap_setup_env.sh is sourced here at runtime (not configured within the Dockerfile)
+# because it depends on host-mounted Hafnium repo paths that are only available
+# when the container is launched. This approach ensures compatibility with
+# the Hafnium developer Docker environment under build/docker/.
+#
+# Also ensure Sphinx/Myst/PlantUML plugin are present in this checkout’s Poetry venv.
+# Idempotent: if already installed, this is a quick no-op; otherwise it bootstraps once.
+# This makes 'poetry run make doc' work out of the box inside the dev container.
+CMD="export PATH=${HAFNIUM_FVP_DIR}/Base_RevC_AEMvA_pkg/models/Linux64_GCC-9.3:\$PATH && \
+     source tools/shrinkwrap/shrinkwrap_setup_env.sh && \
+     poetry install --with docs --no-root && \
+     bash -c \"$*\""
 ${DOCKER} run \
-	${ARGS[@]} \
-	"${IMAGE_ID}" \
-	/bin/bash -c "$*"
+    "${ARGS[@]}" \
+    "${IMAGE_ID}" \
+    /bin/bash -c "$CMD"
